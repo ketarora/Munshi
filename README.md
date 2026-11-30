@@ -20,6 +20,16 @@
 </p>
 
 <p>
+  <a href="https://munshi-gules.vercel.app/">
+    <img src="https://img.shields.io/badge/Live%20Demo-munshi--gules.vercel.app-16a34a?style=for-the-badge&logo=vercel&logoColor=white" alt="Open Live Munshi App" />
+  </a>
+  &nbsp;
+  <a href="https://youtu.be/KUK3E9TXSe8?si=BIpTGSyQl_npkKdN">
+    <img src="https://img.shields.io/badge/▶%20Watch%20Demo%20Video-YouTube-FF0000?style=for-the-badge&logo=youtube&logoColor=white" alt="Watch Munshi Demo Video on YouTube" />
+  </a>
+</p>
+
+<p>
   <a href="#the-core-safety-invariant">Safety Invariant</a> ·
   <a href="#live-surfaces-and-walkthrough">Live Surfaces</a> ·
   <a href="#system-architecture-and-flowcharts">Architecture</a> ·
@@ -378,7 +388,7 @@ erDiagram
 | **Demo DB Reset Latency** | **`0.74 ms` p50 · `1.02 ms` max** | Resets 12 SQLite tables & seeds both families cleanly under `< 5s` budget | [`scripts/measure_latency.py`](scripts/measure_latency.py) |
 | **Browser E2E + Accessibility + Mobile** | **Passed (`J1–J7`, `F-01..F-07`)** | Live Chromium E2E across `/`, `/console`, `/trace`, DTMF `[1]`, Reset Demo, `@axe-core/playwright` WCAG 2A/2AA (`0` serious/critical), & `360px` width check | [`apps/web/tests/e2e.mjs`](apps/web/tests/e2e.mjs) |
 | **Static Builds & Dependency Hygiene** | **`tsc --noEmit`, `next build`, `npm audit`, `pip check`** | `0` high vulnerabilities in `npm audit --audit-level=high`; `No broken requirements` from `pip check` | [`Makefile`](Makefile) |
-| **Not Yet Run / Unmeasured** | **Explicit gaps** | Visual pixel-diff (`F-09`), Lighthouse (`F-10`), `pip-audit`, `mutmut`, Docker runtime test, 10× live rehearsal (`D-01`), & Haryanvi audio WER corpus | [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) |
+| **Not Yet Run / Unmeasured** | **Explicit gaps** | Visual pixel-diff (`F-09`), Lighthouse (`F-10`), `pip-audit`, `mutmut`, 10× live rehearsal (`D-01`), & Haryanvi audio WER corpus | [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) |
 
 ---
 
@@ -409,7 +419,19 @@ npm run dev
 
 Open **[http://127.0.0.1:3000](http://127.0.0.1:3000)** (best in Chrome/Edge for live `SpeechRecognition` + `speechSynthesis`; quick phrases & DTMF `[1 / 2 / *]` work in every browser).
 
-### 3. Optional Container Config & Verification Commands
+### 3. Docker Compose (Verified One-Command Stack)
+
+```bash
+docker compose up --build
+```
+
+Both `munshi-api` (`:8000`) and `munshi-web` (`:3000`) build and run together with `/api/health` passing:
+
+<div align="center">
+  <img src="docs/media/screens/06-docker-compose-running.jpg" alt="Docker Desktop running munshi-api and munshi-web containers with 200 OK health and bootstrap logs" width="90%" />
+</div>
+
+### 4. Verification Commands
 
 ```bash
 # Full backend suite + per-stage latency check
@@ -422,8 +444,6 @@ cd apps/web && npx tsc --noEmit && npm run build && npm run e2e
 # Reset synthetic demo state at any time
 curl -X POST http://127.0.0.1:8000/api/demo/reset
 ```
-
-> **Note:** A `docker-compose.yml` file is included (`docker compose up --build`), though Docker execution was not run in this environment; the two-terminal local setup is the verified demo path.
 
 ---
 
