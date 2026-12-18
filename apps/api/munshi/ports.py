@@ -20,6 +20,10 @@ class PaymentError(RuntimeError):
     """The payment adapter could not complete the charge."""
 
 
+class BillerUnavailable(RuntimeError):
+    """The biller adapter could not be reached or returned an invalid payload."""
+
+
 @dataclass(frozen=True)
 class Bill:
     biller: str
@@ -61,8 +65,11 @@ class PaymentsPort(Protocol):
 
 class BillerPort(Protocol):
     name: str
+    mode: Mode
 
     def fetch_due(self, family_id: str, biller: str) -> Bill: ...
+
+    def list_due(self, family_id: str) -> list[Bill]: ...
 
     def mark_paid(self, family_id: str, biller: str) -> None: ...
 

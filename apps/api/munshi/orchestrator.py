@@ -10,6 +10,8 @@ Rules that hold everywhere in this module:
 
 from __future__ import annotations
 
+import re
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -26,16 +28,26 @@ from .errors import (
     ApprovalAlreadyDecided,
     ApprovalExpired,
     ApprovalNotFound,
+    BillerUnavailableError,
     CallNotFound,
     Forbidden,
     InvalidDecision,
+    InvalidInput,
     SecondFactorRequired,
 )
 from .limits import parse_limits_note
 from .money import rupees_to_paise, speak_amount
 from .policy import PolicyRequest, PolicyResult, evaluate
-from .ports import BillerPort, BillNotFound, NotifierPort, PaymentsPort, UnderstandingPort
+from .ports import (
+    BillerPort,
+    BillerUnavailable,
+    BillNotFound,
+    NotifierPort,
+    PaymentsPort,
+    UnderstandingPort,
+)
 from .privacy import hash_phone
+from .rupeepay import BILLER_CATALOG
 from .statemachine import assert_transition, is_terminal
 
 MONEY_INTENTS = {"pay_bill", "book_gas_cylinder", "refill_medicine"}
@@ -72,6 +84,17 @@ class InMemoryRateLimiter:
         return allowed
 
 
+class DbRateLimiter:
+    """Sliding-window limiter stored in SQLite so limits hold across restarts."""
+
+    def __init__(self, db: Database, clock: Clock) -> None:
+        self.db = db
+        self.clock = clock
+
+    def allow(self, key: str, limit: int, window_seconds: int) -> bool:
+        return self.db.rate_hit(key, limit, window_seconds)
+
+
 class Orchestrator:
     def __init__(
         self,
@@ -85,17 +108,28 @@ class Orchestrator:
         notifier: NotifierPort | None = None,
         registry: CapabilityRegistry | None = None,
     ) -> None:
-        from .adapters.fakes import FakeBiller, MockLedger, SimulatorNotifier
+        from .adapters.billers import build_biller
+        from .adapters.fakes import MockLedger, SimulatorNotifier
 
         self.db = db
         self.clock = clock or db.clock or SystemClock()
-        self.settings = settings or Settings()
+        self.settings = settings or Settings.from_env()
         self.understanding = understanding or self._default_understanding()
         self.payments = payments or MockLedger()
-        self.biller = biller or FakeBiller(db)
+        self.biller = biller or build_biller(db, self.settings)
         self.notifier = notifier or SimulatorNotifier(db)
         self.registry = registry or default_registry()
-        self.limiter = InMemoryRateLimiter(self.clock)
+        self.limiter = DbRateLimiter(db, self.clock)
+        self._call_locks: dict[str, threading.Lock] = {}
+        self._call_locks_guard = threading.Lock()
+
+    def _lock_for_call(self, call_id: str) -> threading.Lock:
+        with self._call_locks_guard:
+            lock = self._call_locks.get(call_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._call_locks[call_id] = lock
+            return lock
 
     @staticmethod
     def _default_understanding() -> UnderstandingPort:
@@ -190,6 +224,21 @@ class Orchestrator:
         silence: bool = False,
         interrupt: bool = False,
     ) -> Outcome:
+        # Serialize turns for one call so a double-tapped confirmation cannot double-execute.
+        with self._lock_for_call(call_id):
+            return self._handle_turn_locked(
+                call_id, text, asr_confidence=asr_confidence, silence=silence, interrupt=interrupt
+            )
+
+    def _handle_turn_locked(
+        self,
+        call_id: str,
+        text: str | None,
+        *,
+        asr_confidence: float = 0.9,
+        silence: bool = False,
+        interrupt: bool = False,
+    ) -> Outcome:
         call = self.db.call(call_id)
         if not call:
             raise CallNotFound(call_id)
@@ -215,6 +264,7 @@ class Orchestrator:
             "understanding": getattr(self.understanding, "name", "rule-based"),
             "payments": self.payments.name,
             "biller": self.biller.name,
+            "biller_mode": self.biller.mode.value,
             "notifier": self.notifier.name,
         }
 
@@ -235,6 +285,13 @@ class Orchestrator:
         self.db.update_call(call_id, meta=meta)
         outcome.trace = trace
         return outcome
+
+    def expire_all_approvals(self) -> list[str]:
+        """Sweep every family. Safe to call from a timer or a health check."""
+        expired: list[str] = []
+        for family in self.db.all_families():
+            expired.extend(self.expire_approvals(family["id"]))
+        return expired
 
     def end_call(self, call_id: str, *, reason: str = "hangup") -> dict[str, Any]:
         call = self.db.call(call_id)
@@ -315,7 +372,21 @@ class Orchestrator:
             fresh = cap.resolve(resolved.detail.get("slots", {}), ctx)
         except Exception:
             fresh = None
-        if fresh is not None and fresh.amount_paise != txn["amount_paise"]:
+        if fresh is None:
+            # Fail closed: never execute on an amount we could not re-validate.
+            assert_transition(TxnState.AWAITING_APPROVAL, TxnState.CANCELLED)
+            self.db.set_transaction_state(txn["id"], TxnState.CANCELLED, reason="revalidation_failed")
+            self.db.set_approval_state(approval_id, "STALE", decided_by=by, channel=channel, at=iso(self.clock.now()))
+            self._safe_callback(
+                family_id,
+                "approval_stale",
+                "Bill ki pushti nahi ho payi, isliye payment nahi hua. Kuch nahi kata.",
+                txn["id"],
+            )
+            self.db.audit("system", "approval.revalidation_failed", {"txn_id": txn["id"]})
+            self._clear_call_awaiting(family_id, txn["id"])
+            return {"status": "revalidation_failed", "txn": self.db.transaction(txn["id"])}
+        if fresh.amount_paise != txn["amount_paise"]:
             assert_transition(TxnState.AWAITING_APPROVAL, TxnState.CANCELLED)
             self.db.set_transaction_state(txn["id"], TxnState.CANCELLED, reason="amount_changed")
             self.db.set_approval_state(approval_id, "STALE", decided_by=by, channel=channel, at=iso(self.clock.now()))
@@ -453,6 +524,62 @@ class Orchestrator:
             return {"action": "resume", **self.set_paused(family_id, False, actor="child", channel="voice")}
         return {"action": "unknown", "message": "Sirf 'Munshi ruk jao' ya 'Munshi chalu karo' samajh aaya."}
 
+    # ------------------------------------------------------------------ bills
+    def sync_bills(self, family_id: str) -> dict[str, Any]:
+        if not self.db.family(family_id):
+            raise Forbidden("unknown family")
+        now = iso(self.clock.now())
+        try:
+            due = self.biller.list_due(family_id)
+        except BillerUnavailable as exc:
+            self.db.audit(
+                "biller", "bills.sync_failed",
+                {"family_id": family_id, "adapter": self.biller.name, "reason": str(exc)[:120]},
+            )
+            raise BillerUnavailableError(
+                "Biller se abhi baat nahi ho rahi. Thodi der baad try kijiye."
+            ) from exc
+        source = "biller" if self.biller.mode is Mode.LIVE else "demo_catalog"
+        for bill in due:
+            self.db.upsert_bill(
+                family_id=family_id,
+                biller=bill.biller,
+                account_no=bill.account_no,
+                amount_paise=bill.amount_paise,
+                due_date=bill.due_date,
+                source=source,
+                synced_at=now,
+            )
+        self.db.audit(
+            "biller", "bills.synced",
+            {"family_id": family_id, "adapter": self.biller.name,
+             "count": len(due), "mode": self.biller.mode.value},
+        )
+        return {
+            "synced": len(due),
+            "bills": self.db.list_bills(family_id),
+            "adapter": self.biller.name,
+            "mode": self.biller.mode.value,
+            "synced_at": now,
+        }
+
+    def link_bill_account(self, family_id: str, biller: str, account_no: str) -> dict[str, Any]:
+        if not self.db.family(family_id):
+            raise Forbidden("unknown family")
+        biller = (biller or "").strip().lower()
+        account_no = (account_no or "").strip().upper()
+        if biller not in BILLER_CATALOG:
+            raise InvalidInput("Biller bijli, paani ya mobile mein se ho.")
+        if not re.fullmatch(r"[A-Z0-9][A-Z0-9-]{2,19}", account_no):
+            raise InvalidInput("Account number 3 se 20 letters/digits ka ho.")
+        account = self.db.link_bill_account(family_id, biller, account_no)
+        self.db.audit(
+            "child", "bill.account_linked",
+            {"family_id": family_id, "biller": biller},
+        )
+        result = self.sync_bills(family_id)
+        return {"linked": account, **result}
+
     # ------------------------------------------------------------- console view
     def console_snapshot(self, family_id: str) -> dict[str, Any]:
         family = self.db.family(family_id)
@@ -467,6 +594,8 @@ class Orchestrator:
         approvals = self.db.approvals(family_id, limit=12)
         txns = self.db.transactions(family_id, limit=25)
         bills = self.db.list_bills(family_id)
+        bill_history = self.db.list_bill_history(family_id, limit=10)
+        bill_accounts = self.db.list_bill_accounts(family_id)
         calls = self.db.list_calls(family_id, limit=8)
         audit = self.db.verify_audit()
         return {
@@ -483,6 +612,8 @@ class Orchestrator:
             "approvals": approvals,
             "ledger": [self._txn_public(t) for t in txns],
             "bills": bills,
+            "bill_history": bill_history,
+            "bill_accounts": bill_accounts,
             "notifications": self.db.notifications(family_id, limit=20, channel="child_simulator"),
             "callbacks": self.db.notifications(family_id, limit=20, channel="call_callback"),
             "calls": calls,
@@ -492,6 +623,7 @@ class Orchestrator:
                 "payments": self.payments.mode.value,
                 "payments_adapter": self.payments.name,
                 "biller": self.biller.name,
+                "biller_mode": self.biller.mode.value,
                 "notifier": self.notifier.name,
             },
         }
@@ -626,8 +758,16 @@ class Orchestrator:
             resolved = cap.resolve(proposal.slots, ctx)
         except BillNotFound:
             self._safe_notify_child(family_id, "bill_missing", "Amma ne bill ke liye kaha, par koi unpaid bill nahi mila.")
-            self.db.audit("action", "resolve.failed", {"capability": cap.name, "reason": "bill_not_found"})
+            self.db.audit("action", "resolve.failed", {"family_id": family_id, "capability": cap.name, "reason": "bill_not_found"})
             return Outcome("Abhi koi bill nahi mil raha. Beta ko bata diya.", "REJECT", meta.get("lang", "hi"))
+        except BillerUnavailable:
+            trace["degraded"] = True
+            self.db.audit("action", "resolve.failed", {"family_id": family_id, "capability": cap.name, "reason": "biller_unavailable"})
+            self._safe_notify_child(family_id, "biller_unavailable", "Biller se baat nahi ho rahi, isliye kuch nahi kiya.")
+            return Outcome(
+                "Abhi biller se baat nahi ho rahi. Thodi der baad try kijiye. Kuch nahi kata.",
+                "REJECT", meta.get("lang", "hi"),
+            )
         except Exception as exc:
             trace["degraded"] = True
             self.db.audit("action", "resolve.failed", {"capability": cap.name, "reason": type(exc).__name__})
@@ -816,7 +956,22 @@ class Orchestrator:
         except Exception:
             fresh = None
 
-        if fresh is not None and fresh.amount_paise != txn["amount_paise"]:
+        if fresh is None:
+            # Fail closed: the biller could not confirm the amount, so nothing executes.
+            assert_transition(TxnState.AWAITING_READBACK, TxnState.CANCELLED)
+            self.db.set_transaction_state(txn["id"], TxnState.CANCELLED, reason="revalidation_failed")
+            meta.update({"awaiting": None, "pending_txn": None})
+            self.db.audit("system", "readback.revalidation_failed", {"txn_id": txn["id"]})
+            self._safe_notify_child(
+                txn["family_id"], "revalidation_failed",
+                "Bill ki pushti nahi ho payi, isliye payment nahi hua. Kuch nahi kata.", txn["id"],
+            )
+            return Outcome(
+                "Bill ki pushti nahi ho payi. Kuch nahi kata. Dobara boliye.",
+                "REJECT", lang, txn=self.db.transaction(txn["id"]),
+            )
+
+        if fresh.amount_paise != txn["amount_paise"]:
             assert_transition(TxnState.AWAITING_READBACK, TxnState.CANCELLED)
             self.db.set_transaction_state(txn["id"], TxnState.CANCELLED, reason="amount_changed")
             new_txn = self._create_txn(

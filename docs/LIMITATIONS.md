@@ -7,6 +7,12 @@ This file is intentionally blunt. Do not remove warnings from the UI or pitch.
 - **No real money moves.** Bill payment runs on `MockLedger`, labelled SANDBOX in
   every surface. Cashfree is not integrated: access terms and the current MCP/wallet
   contract were not verified, and Cashfree is not a hackathon sponsor.
+- **Bills come from a fake biller by default.** `FakeBiller` reads the local
+  `bills` table and a demo catalog (`bijli` ₹1,240, `paani` ₹750, `mobile` ₹299).
+  No real utility biller is integrated. A live gateway can be enabled with
+  `MUNSHI_BILLER_URL` and `MUNSHI_BILLER_API_KEY`; it must implement
+  `docs/BILLER_CONTRACT.md`. If the biller is down or returns a bad payload, the
+  call is refused and any pending transaction is cancelled (`revalidation_failed`).
 - **Gas and medicine are simulated.** Fixed synthetic prices, no LPG distributor, no
   pharmacy. They exist to show the capability-plugin pattern, not fulfilment.
 - **No telephony.** There is no inbound phone number, no live call interception, and
@@ -26,22 +32,35 @@ This file is intentionally blunt. Do not remove warnings from the UI or pitch.
 
 ## Security and auth
 
-- The family console uses a **demo child token** supplied to the browser
-  (`NEXT_PUBLIC_MUNSHI_TOKEN`). It is not production authentication and would need to
-  be replaced by real sessions/OTP before any public deployment.
-- Rate limiting for unknown callers is in-memory per process, not distributed.
+- The family console supports **hashed session tokens** from `POST /api/auth/login`
+  (child phone + one-time code). A fixed **demo child token**
+  (`NEXT_PUBLIC_MUNSHI_TOKEN`) also works while `MUNSHI_ALLOW_DEMO_TOKENS=true`;
+  set it to `false` to require sessions. The login OTP is still a configured value
+  (`MUNSHI_LOGIN_OTP`), not an SMS provider — real OTP delivery is not shipped.
+- Rate limiting is now stored in SQLite (`rate_events`) and shared across workers on
+  the same database; it is not a distributed limiter across separate databases.
 - Webhook HMAC uses a demo secret from configuration. Rotate and store it properly
   before real use.
+- `/api/metrics` requires `MUNSHI_ADMIN_TOKEN`; it is disabled until that is set.
+- `/api/demo/reset` is open in the demo environment and requires the admin token in
+  other environments.
 - No independent penetration test has been run. Tests cover IDOR, limit-path abuse,
-  audit tampering, fuzzed JSON and PII scrubbing, but that is not a security audit.
+  tenant-scoped audit views, audit tampering, fuzzed JSON and PII scrubbing, but
+  that is not a security audit.
 
 ## Verification gaps
 
 - Automated visual-diff snapshots (`F-09`), Lighthouse audits (`F-10`), `pip-audit` and
   mutation testing were **not executed**. (Playwright E2E for J1–J7, `@axe-core/playwright`
   WCAG 2A/2AA checks, 360px responsive checks, and `npm audit --audit-level=high` pass.)
-- Docker Compose configuration is provided but was **not built or run** in this
-  environment; the documented local path is the verified one.
+- Docker Compose was built and run on the development laptop after enabling
+  CPU virtualization in BIOS: both images built, both containers became healthy,
+  the 19-check live smoke test and the Playwright E2E suite passed against the
+  containers. A fresh-clone run on a second machine is still unverified.
+- The scale-up release added Postgres-ready boundaries, sessions, onboarding and
+  ops endpoints, but the database is still SQLite. Postgres, real SMS OTP,
+  telephony and live payment adapters remain gated on accounts or contracts; see
+  `docs/SCALE_PLAN.md`.
 - The 10× demo rehearsal (D-01) and fresh-clone test (R-05) have not been performed
   by a second person.
 - Latency is measured in-process (see EVAL.md), not over a real phone network.

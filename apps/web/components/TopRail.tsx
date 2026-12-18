@@ -3,13 +3,14 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useState } from "react";
-import { RotateCcw, PhoneCall, BookOpen, ShieldCheck } from "lucide-react";
+import { RotateCcw, PhoneCall, BookOpen, ShieldCheck, UserRound } from "lucide-react";
 import { api } from "@/lib/api";
 
 const links = [
   { href: "/", label: "Call Stage", icon: PhoneCall },
   { href: "/console", label: "Family Console", icon: BookOpen },
   { href: "/trace", label: "Under the Hood", icon: ShieldCheck },
+  { href: "/login", label: "Sign in", icon: UserRound },
 ];
 
 export default function TopRail() {

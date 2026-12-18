@@ -61,9 +61,61 @@ class MockLedger:
 
 
 @dataclass
+class PersistentLedger:
+    """SQLite-backed sandbox ledger. Idempotency survives process restarts."""
+
+    db: Database
+    name: str = "persistent-ledger"
+    mode: Mode = Mode.SIMULATED
+    fail_next: int = 0
+
+    def charge(
+        self,
+        *,
+        family_id: str,
+        capability: str,
+        payee: str,
+        amount_paise: int,
+        idempotency_key: str,
+        description: str,
+    ) -> ExecutionResult:
+        existing = self.db.ledger_entry(idempotency_key)
+        if existing:
+            return ExecutionResult(
+                ok=True,
+                reference=existing["reference"],
+                message=f"{description} charged in sandbox ledger (idempotent replay)",
+                mode=self.mode,
+                raw={"amount_paise": existing["amount_paise"], "payee": existing["payee"], "family_id": family_id},
+            )
+        if self.fail_next > 0:
+            self.fail_next -= 1
+            raise PaymentError("sandbox ledger declined the charge")
+        reference = f"MNS-{uuid.uuid4().hex[:10].upper()}"
+        row = self.db.record_ledger_entry(
+            idempotency_key=idempotency_key,
+            family_id=family_id,
+            capability=capability,
+            payee=payee,
+            amount_paise=amount_paise,
+            reference=reference,
+        )
+        return ExecutionResult(
+            ok=True,
+            reference=row["reference"],
+            message=f"{description} charged in sandbox ledger",
+            mode=self.mode,
+            raw={"amount_paise": amount_paise, "payee": payee, "family_id": family_id},
+        )
+
+
+@dataclass
 class FakeBiller:
+    """SIMULATED biller backed by the local bills table and demo catalog."""
+
     db: Database
     name: str = "fake-biller"
+    mode: Mode = Mode.SIMULATED
 
     def fetch_due(self, family_id: str, biller: str) -> Bill:
         row = self.db.bill(family_id, biller)
@@ -75,6 +127,41 @@ class FakeBiller:
             amount_paise=row["amount_paise"],
             due_date=row["due_date"],
         )
+
+    def list_due(self, family_id: str) -> list[Bill]:
+        from datetime import timedelta
+
+        from ..clock import iso
+        from ..rupeepay import BILLER_CATALOG
+
+        now = self.db.clock.now()
+        due_date = (now + timedelta(days=7)).date().isoformat()
+        for account in self.db.list_bill_accounts(family_id):
+            biller = account["biller"]
+            if self.db.bill_any(family_id, biller) is not None:
+                continue
+            price = BILLER_CATALOG.get(biller, {}).get("demo_paise")
+            if price is None:
+                continue
+            self.db.upsert_bill(
+                family_id=family_id,
+                biller=biller,
+                account_no=account["account_no"],
+                amount_paise=price,
+                due_date=due_date,
+                source="demo_catalog",
+                synced_at=iso(now),
+                reset_paid=True,
+            )
+        return [
+            Bill(
+                biller=row["biller"],
+                account_no=row["account_no"],
+                amount_paise=row["amount_paise"],
+                due_date=row["due_date"],
+            )
+            for row in self.db.list_bills(family_id)
+        ]
 
     def mark_paid(self, family_id: str, biller: str) -> None:
         row = self.db.bill(family_id, biller)

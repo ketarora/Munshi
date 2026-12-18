@@ -63,7 +63,14 @@ class PayBill:
             description=resolved.description,
         )
         if result.ok:
-            ctx.biller.mark_paid(ctx.family_id, resolved.payee)
+            try:
+                ctx.biller.mark_paid(ctx.family_id, resolved.payee)
+            except Exception:
+                # The charge already settled. A biller sync failure must not turn it into FAILED.
+                ctx.db.audit(
+                    "biller", "bill.mark_paid_failed",
+                    {"family_id": ctx.family_id, "biller": resolved.payee},
+                )
         return result
 
     def describe_for_speech(self, resolved: ResolvedAction, lang: str = "hi") -> str:

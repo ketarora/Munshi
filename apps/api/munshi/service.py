@@ -1,24 +1,31 @@
-"""FastAPI surface: call gateway, family console, judge trace, webhooks."""
+"""FastAPI surface: call gateway, family console, judge trace, webhooks, auth."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+import logging
 import os
 import time
+import uuid
 from typing import Any
 
 from fastapi import Body, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from .adapters.fakes import PersistentLedger
 from .clock import Clock, SystemClock, iso
 from .config import Settings
 from .db import Database
 from .domain import TxnState
 from .errors import MunshiError
 from .orchestrator import Orchestrator
+from .privacy import hash_phone, mask_phone, normalise_phone
+
+logger = logging.getLogger("munshi.api")
 
 
 class StartCallIn(BaseModel):
@@ -58,6 +65,26 @@ class ConfirmLimitsIn(BaseModel):
     second_factor: str | None = Field(default=None, max_length=20)
 
 
+class LoginIn(BaseModel):
+    phone: str = Field(min_length=10, max_length=20)
+    otp: str = Field(min_length=4, max_length=12)
+
+
+class BillLinkIn(BaseModel):
+    biller: str = Field(min_length=1, max_length=20)
+    account_no: str = Field(min_length=3, max_length=24)
+
+
+class OnboardIn(BaseModel):
+    family_name: str = Field(min_length=1, max_length=80)
+    parent_name: str = Field(min_length=1, max_length=80)
+    parent_phone: str = Field(min_length=10, max_length=20)
+    child_name: str = Field(min_length=1, max_length=80)
+    child_phone: str = Field(min_length=10, max_length=20)
+    monthly_rupees: int = Field(default=5000, ge=100, le=1000000)
+    per_txn_rupees: int = Field(default=2000, ge=100, le=1000000)
+
+
 def _verify_signature(secret: str, body: bytes, signature: str | None) -> bool:
     if not signature:
         return False
@@ -73,11 +100,14 @@ def create_app(
     orchestrator: Orchestrator | None = None,
 ) -> FastAPI:
     clock = clock or SystemClock()
-    db = db or Database(clock=clock)
-    settings = settings or Settings()
-    orchestrator = orchestrator or Orchestrator(db, clock=clock, settings=settings)
+    settings = settings or Settings.from_env()
+    db = db or Database(settings.db_path or ":memory:", clock=clock)
+    orchestrator = orchestrator or Orchestrator(
+        db, clock=clock, settings=settings, payments=PersistentLedger(db)
+    )
+    started_at = time.monotonic()
 
-    app = FastAPI(title="Munshi API", version="0.1.0")
+    app = FastAPI(title="Munshi API", version="0.2.0")
     app.state.db = db
     app.state.clock = clock
     app.state.settings = settings
@@ -97,33 +127,247 @@ def create_app(
         allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$|^https://[a-zA-Z0-9-]+\.vercel\.app$",
         allow_methods=["*"],
         allow_headers=["*"],
+        allow_private_network=True,
+        expose_headers=["X-Request-ID"],
     )
+
+    @app.middleware("http")
+    async def request_context(request: Request, call_next):  # type: ignore[no-untyped-def]
+        request_id = request.headers.get("x-request-id") or f"req_{uuid.uuid4().hex[:12]}"
+        started = time.perf_counter()
+        response = await call_next(request)
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+        response.headers["X-Request-ID"] = request_id
+        if request.url.path.startswith("/api/"):
+            logger.info(
+                json.dumps(
+                    {
+                        "request_id": request_id,
+                        "method": request.method,
+                        "path": request.url.path,
+                        "status": response.status_code,
+                        "ms": elapsed_ms,
+                    }
+                )
+            )
+        return response
 
     @app.exception_handler(MunshiError)
     async def munshi_error(_: Request, exc: MunshiError) -> Any:
-        from fastapi.responses import JSONResponse
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": type(exc).__name__, "detail": str(exc)},
+        )
 
-        return JSONResponse(status_code=exc.status_code, content={"error": type(exc).__name__, "detail": str(exc)})
+    def resolve_token(token: str | None) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
+        """Return (family, session_or_None) for a valid session or demo token."""
+        if not token:
+            return None
+        session = db.session(token)
+        if session:
+            family = db.family(session["family_id"])
+            if family:
+                return family, session
+        if settings.allow_demo_tokens:
+            family = db.family_by_token(token)
+            if family:
+                return family, None
+        return None
 
     def family_or_401(token: str | None) -> dict[str, Any]:
-        if not token:
-            raise HTTPException(status_code=401, detail="Missing X-Munshi-Token")
-        family = db.family_by_token(token)
-        if not family:
-            raise HTTPException(status_code=401, detail="Unknown console token")
-        return family
+        resolved = resolve_token(token)
+        if resolved is None:
+            if not token:
+                raise HTTPException(status_code=401, detail="Missing X-Munshi-Token")
+            raise HTTPException(status_code=401, detail="Unknown or expired console token")
+        return resolved[0]
 
+    def require_admin(x_munshi_admin: str | None) -> None:
+        if not settings.admin_token or not x_munshi_admin:
+            raise HTTPException(status_code=403, detail="Admin token required")
+        if not hmac.compare_digest(settings.admin_token, x_munshi_admin):
+            raise HTTPException(status_code=403, detail="Admin token required")
+
+    # ------------------------------------------------------------------ system
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         return {
             "ok": True,
             "service": "munshi-api",
+            "version": "0.2.0",
             "payments_adapter": orchestrator.payments.name,
             "payments_mode": orchestrator.payments.mode.value,
+            "biller": orchestrator.biller.name,
+            "biller_mode": orchestrator.biller.mode.value,
             "understanding": getattr(orchestrator.understanding, "name", "rule-based"),
             "audit_ok": db.verify_audit().ok,
         }
 
+    @app.get("/api/ready")
+    def ready() -> JSONResponse:
+        try:
+            db.conn.execute("SELECT 1").fetchone()
+            audit = db.verify_audit()
+            ok = audit.ok
+            payload: dict[str, Any] = {
+                "ready": ok,
+                "database": "ok",
+                "audit_ok": audit.ok,
+                "audit_entries": audit.entries,
+            }
+        except Exception as exc:  # pragma: no cover - defensive
+            ok = False
+            payload = {"ready": False, "database": "error", "detail": type(exc).__name__}
+        return JSONResponse(status_code=200 if ok else 503, content=payload)
+
+    @app.get("/api/metrics")
+    def metrics(x_munshi_admin: str | None = Header(default=None)) -> dict[str, Any]:
+        require_admin(x_munshi_admin)
+        audit = db.verify_audit()
+        return {
+            "environment": settings.environment,
+            "uptime_seconds": round(time.monotonic() - started_at, 2),
+            "audit_ok": audit.ok,
+            "counters": db.metrics(),
+            "modes": {
+                "understanding": getattr(orchestrator.understanding, "name", "rule-based"),
+                "payments": orchestrator.payments.mode.value,
+                "payments_adapter": orchestrator.payments.name,
+                "biller": orchestrator.biller.name,
+                "notifier": orchestrator.notifier.name,
+                "demo_tokens_allowed": settings.allow_demo_tokens,
+            },
+        }
+
+    # -------------------------------------------------------------------- auth
+    @app.post("/api/auth/login")
+    def login(payload: LoginIn) -> dict[str, Any]:
+        digits = normalise_phone(payload.phone)
+        phone_hash = hash_phone(digits)
+        if not db.rate_hit(
+            f"login:{phone_hash}",
+            settings.login_attempt_limit,
+            settings.login_attempt_window_seconds,
+        ):
+            raise HTTPException(status_code=429, detail="Bahut baar galat koshish. Thodi der baad try karein.")
+        user = db.user_by_phone_hash(phone_hash)
+        otp_ok = hmac.compare_digest(payload.otp.strip(), settings.login_otp)
+        if not user or user["role"] != "child" or not otp_ok:
+            db.audit("auth", "login.failed", {"caller_ref": phone_hash})
+            raise HTTPException(status_code=401, detail="Phone ya code galat hai.")
+        family = db.family(user["family_id"])
+        if not family:
+            raise HTTPException(status_code=401, detail="Family not found.")
+        session = db.create_session(
+            family_id=family["id"],
+            user_id=user["id"],
+            role="child",
+            ttl_seconds=settings.session_ttl_seconds,
+        )
+        db.audit(
+            "auth", "session.created",
+            {"family_id": family["id"], "user_id": user["id"], "role": "child"},
+        )
+        return {
+            "token": session["token"],
+            "expires_at": session["expires_at"],
+            "family": {"id": family["id"], "name": family["name"]},
+            "user": {"id": user["id"], "name": user["display_name"], "role": "child"},
+        }
+
+    @app.post("/api/auth/logout")
+    def logout(x_munshi_token: str | None = Header(default=None)) -> dict[str, Any]:
+        resolved = resolve_token(x_munshi_token)
+        if resolved is None:
+            raise HTTPException(status_code=401, detail="Unknown or expired console token")
+        family, session = resolved
+        if session and x_munshi_token:
+            db.revoke_session(x_munshi_token)
+        db.audit("auth", "session.revoked", {"family_id": family["id"]})
+        return {"ok": True}
+
+    @app.get("/api/auth/me")
+    def me(x_munshi_token: str | None = Header(default=None)) -> dict[str, Any]:
+        resolved = resolve_token(x_munshi_token)
+        if resolved is None:
+            raise HTTPException(status_code=401, detail="Unknown or expired console token")
+        family, session = resolved
+        user = db.users(family["id"])
+        child = next((u for u in user if u["role"] == "child"), None)
+        return {
+            "family": {"id": family["id"], "name": family["name"]},
+            "user": {
+                "id": session["user_id"] if session else (child["id"] if child else None),
+                "name": child["display_name"] if child else "",
+                "role": "child",
+            },
+            "auth_mode": "session" if session else "demo_token",
+            "expires_at": session["expires_at"] if session else None,
+        }
+
+    # -------------------------------------------------------------- onboarding
+    @app.post("/api/onboarding/family")
+    def onboard_family(payload: OnboardIn) -> dict[str, Any]:
+        parent_digits = normalise_phone(payload.parent_phone)
+        child_digits = normalise_phone(payload.child_phone)
+        if len(parent_digits) != 10 or len(child_digits) != 10:
+            raise HTTPException(status_code=422, detail="Phone number 10 digits ka hona chahiye.")
+        if parent_digits == child_digits:
+            raise HTTPException(status_code=422, detail="Parent aur child ke number alag hone chahiye.")
+        parent_hash = hash_phone(parent_digits)
+        child_hash = hash_phone(child_digits)
+        if db.user_by_phone_hash(parent_hash) or db.user_by_phone_hash(child_hash):
+            raise HTTPException(status_code=409, detail="Ye number pehle se registered hai.")
+        if payload.per_txn_rupees > payload.monthly_rupees:
+            raise HTTPException(status_code=422, detail="Per-transaction limit monthly limit se zyada nahi ho sakti.")
+        monthly = payload.monthly_rupees * 100
+        per_txn = payload.per_txn_rupees * 100
+        daily = min(monthly, per_txn * 2)
+        family_id = f"fam_{uuid.uuid4().hex[:8]}"
+        parent_id = f"usr_{uuid.uuid4().hex[:8]}"
+        child_id = f"usr_{uuid.uuid4().hex[:8]}"
+        family = db.create_family(
+            family_id=family_id,
+            name=payload.family_name.strip(),
+            child_token=f"cht_{uuid.uuid4().hex}",
+            timezone=settings.monthly_timezone,
+            parent_id=parent_id,
+            parent_name=payload.parent_name.strip(),
+            parent_phone_hash=parent_hash,
+            child_id=child_id,
+            child_name=payload.child_name.strip(),
+            child_phone_hash=child_hash,
+            per_txn_cap=per_txn,
+            daily_cap=daily,
+            monthly_cap=monthly,
+            hard_ceiling=monthly,
+            capabilities_enabled=["pay_bill", "book_gas_cylinder", "refill_medicine", "message_child"],
+            allowlisted_payees=["bijli", "gas", "dawai"],
+        )
+        session = db.create_session(
+            family_id=family["id"], user_id=child_id, role="child",
+            ttl_seconds=settings.session_ttl_seconds,
+        )
+        db.audit(
+            "onboarding", "family.created",
+            {"family_id": family["id"], "monthly_cap": monthly, "per_txn_cap": per_txn},
+        )
+        return {
+            "family_id": family["id"],
+            "family_name": family["name"],
+            "parent": {"name": payload.parent_name.strip(), "masked": mask_phone(parent_digits)},
+            "child": {"name": payload.child_name.strip(), "masked": mask_phone(child_digits)},
+            "token": session["token"],
+            "expires_at": session["expires_at"],
+            "limits": {
+                "per_txn_cap_paise": per_txn,
+                "daily_cap_paise": daily,
+                "monthly_cap_paise": monthly,
+                "hard_ceiling_paise": monthly,
+            },
+        }
+
+    # ------------------------------------------------------------------- calls
     @app.post("/api/calls/start")
     def start_call(payload: StartCallIn) -> dict[str, Any]:
         return orchestrator.start_call(payload.caller_number)
@@ -163,12 +407,15 @@ def create_app(
     def end_call(call_id: str) -> dict[str, Any]:
         return orchestrator.end_call(call_id)
 
+    # ----------------------------------------------------------------- console
     @app.get("/api/console/bootstrap")
     def bootstrap(request: Request, x_munshi_token: str | None = Header(default=None)) -> dict[str, Any]:
         family = family_or_401(x_munshi_token)
         snapshot = orchestrator.console_snapshot(family["id"])
         snapshot["modes"]["asr"] = "browser-live"
         snapshot["modes"]["tts"] = "browser-live"
+        resolved = resolve_token(x_munshi_token)
+        snapshot["auth_mode"] = "session" if resolved and resolved[1] else "demo_token"
         return snapshot
 
     @app.post("/api/console/approvals/{approval_id}")
@@ -224,6 +471,31 @@ def create_app(
             family["id"], payload.token, confirmed=payload.confirmed, second_factor=payload.second_factor,
         )
 
+    @app.get("/api/console/bills")
+    def bills(x_munshi_token: str | None = Header(default=None)) -> dict[str, Any]:
+        family = family_or_401(x_munshi_token)
+        return {
+            "bills": db.list_bills(family["id"]),
+            "history": db.list_bill_history(family["id"], limit=10),
+            "accounts": db.list_bill_accounts(family["id"]),
+            "modes": {
+                "biller": orchestrator.biller.name,
+                "biller_mode": orchestrator.biller.mode.value,
+            },
+        }
+
+    @app.post("/api/console/bills/sync")
+    def bills_sync(x_munshi_token: str | None = Header(default=None)) -> dict[str, Any]:
+        family = family_or_401(x_munshi_token)
+        return orchestrator.sync_bills(family["id"])
+
+    @app.post("/api/console/bills/link")
+    def bills_link(
+        payload: BillLinkIn, x_munshi_token: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        family = family_or_401(x_munshi_token)
+        return orchestrator.link_bill_account(family["id"], payload.biller, payload.account_no)
+
     @app.get("/api/calls")
     def list_calls(x_munshi_token: str | None = Header(default=None), limit: int = 12) -> dict[str, Any]:
         family = family_or_401(x_munshi_token)
@@ -243,16 +515,16 @@ def create_app(
             "call": call,
             "turns": db.turns(call_id),
             "audit": {"ok": audit.ok, "entries": audit.entries, "first_bad_seq": audit.first_bad_seq},
-            "audit_rows": db.audit_rows()[-40:],
+            "audit_rows": db.audit_rows(family_id=family["id"])[-40:],
         }
 
     @app.get("/api/audit")
     def audit(x_munshi_token: str | None = Header(default=None)) -> dict[str, Any]:
-        family_or_401(x_munshi_token)
+        family = family_or_401(x_munshi_token)
         status = db.verify_audit()
         return {
             "ok": status.ok, "entries": status.entries, "first_bad_seq": status.first_bad_seq,
-            "rows": db.audit_rows()[-80:],
+            "rows": db.audit_rows(family_id=family["id"])[-80:],
         }
 
     @app.post("/api/webhooks/payments")
@@ -282,7 +554,9 @@ def create_app(
         return {"status": "accepted", "event_id": event_id}
 
     @app.post("/api/demo/reset")
-    def demo_reset() -> dict[str, Any]:
+    def demo_reset(x_munshi_admin: str | None = Header(default=None)) -> dict[str, Any]:
+        if settings.environment not in {"demo", "test", "development", "dev"}:
+            require_admin(x_munshi_admin)
         started = time.perf_counter()
         db.reset()
         elapsed_ms = round((time.perf_counter() - started) * 1000, 2)

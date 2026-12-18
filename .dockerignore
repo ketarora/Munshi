@@ -1,0 +1,18 @@
+# Keep the build context small and free of host-only artefacts.
+.git
+.github
+.freebuff
+.venv
+**/__pycache__
+**/*.pyc
+.hypothesis
+.pytest_cache
+.rundata
+apps/api/var
+apps/web/node_modules
+apps/web/.next
+apps/web/test-results
+submission
+docs
+*.log
+.env

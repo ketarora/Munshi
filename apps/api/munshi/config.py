@@ -26,6 +26,13 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 @dataclass(frozen=True)
 class Settings:
     """Runtime tuning. All money values are integer paise."""
@@ -46,6 +53,17 @@ class Settings:
     default_hard_ceiling: int = 500000
     record_calls_disclosure: bool = True
     environment: str = field(default_factory=lambda: os.environ.get("MUNSHI_ENV", "demo"))
+    # --- production hardening knobs -----------------------------------------
+    db_path: str = field(default_factory=lambda: os.environ.get("MUNSHI_DB", ""))
+    session_ttl_seconds: int = 86400
+    login_otp: str = "246810"
+    login_attempt_limit: int = 5
+    login_attempt_window_seconds: int = 900
+    allow_demo_tokens: bool = True
+    admin_token: str = ""
+    biller_url: str = ""
+    biller_api_key: str = ""
+    biller_timeout_seconds: float = 5.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -56,6 +74,18 @@ class Settings:
             approval_ttl_seconds=_env_int("MUNSHI_APPROVAL_TTL", 900),
             demo_second_factor=os.environ.get("MUNSHI_DEMO_SECOND_FACTOR", "246810"),
             webhook_secret=os.environ.get("MUNSHI_WEBHOOK_SECRET", "whsec_demo_munshi_sandbox"),
+            db_path=os.environ.get("MUNSHI_DB", ""),
+            session_ttl_seconds=_env_int("MUNSHI_SESSION_TTL", 86400),
+            login_otp=os.environ.get("MUNSHI_LOGIN_OTP", os.environ.get("MUNSHI_DEMO_SECOND_FACTOR", "246810")),
+            login_attempt_limit=_env_int("MUNSHI_LOGIN_ATTEMPT_LIMIT", 5),
+            login_attempt_window_seconds=_env_int("MUNSHI_LOGIN_ATTEMPT_WINDOW", 900),
+            allow_demo_tokens=_env_bool("MUNSHI_ALLOW_DEMO_TOKENS", True),
+            admin_token=os.environ.get("MUNSHI_ADMIN_TOKEN", ""),
+            biller_url=os.environ.get("MUNSHI_BILLER_URL", ""),
+            biller_api_key=os.environ.get("MUNSHI_BILLER_API_KEY", ""),
+            biller_timeout_seconds=_env_float("MUNSHI_BILLER_TIMEOUT", 5.0),
+            record_calls_disclosure=_env_bool("MUNSHI_RECORD_DISCLOSURE", True),
+            environment=os.environ.get("MUNSHI_ENV", "demo"),
         )
 
     def with_overrides(self, **kwargs: object) -> "Settings":

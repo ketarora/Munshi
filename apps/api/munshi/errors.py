@@ -33,3 +33,11 @@ class InvalidDecision(MunshiError):
 
 class SecondFactorRequired(MunshiError):
     status_code = 428
+
+
+class InvalidInput(MunshiError):
+    status_code = 422
+
+
+class BillerUnavailableError(MunshiError):
+    status_code = 503

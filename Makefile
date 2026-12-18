@@ -38,7 +38,7 @@ audit:
 	cd apps/web && npm audit --audit-level=high
 	$(PY) -m pip check
 
-# Full stack in containers (config provided; verify Docker on your machine).
+# Full stack in containers (verified on the development laptop).
 dev:
 	docker compose up --build
 

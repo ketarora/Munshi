@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/Python-3.11%2B-26344f?style=for-the-badge&logo=python&logoColor=f5efe2" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/FastAPI-Deterministic%20Core-3f6b4f?style=for-the-badge&logo=fastapi&logoColor=f5efe2" alt="FastAPI" />
   <img src="https://img.shields.io/badge/Next.js%2016-React%2019%20%2B%20Three.js-15171c?style=for-the-badge&logo=nextdotjs&logoColor=f5efe2" alt="Next.js 16" />
-  <img src="https://img.shields.io/badge/Pytest%20%2B%20Hypothesis-78%2F78%20Passed-b03820?style=for-the-badge" alt="78/78 Backend Tests Passed" />
+  <img src="https://img.shields.io/badge/Pytest%20%2B%20Hypothesis-100%2F100%20Passed-b03820?style=for-the-badge" alt="100/100 Backend Tests Passed" />
   <img src="https://img.shields.io/badge/Playwright%20%2B%20Axe-J1--J7%20%2B%20WCAG%20AA-a97f35?style=for-the-badge" alt="Playwright E2E and WCAG AA Passing" />
   <img src="https://img.shields.io/badge/Payments-SANDBOX%20MockLedger-8f2a16?style=for-the-badge" alt="Sandbox Ledger Only" />
 </p>
@@ -59,11 +59,20 @@ Every capability carries an explicit `LIVE`, `SANDBOX`, or `SIMULATED` stamp acr
 | **Browser Voice (ASR + TTS)** | `LIVE` | Chrome `SpeechRecognition` (`hi-IN` / `en-IN`) + Web `speechSynthesis`, paired with DTMF keypad fallback (`1` = yes, `2` = no, `*` = repeat) |
 | **Understanding (Hindi / Hinglish / English)** | `LIVE` | Deterministic schema-locked intent parser tested on a 150-utterance regression set; discards prompt injections as `unclear`; optional LLM port disabled by default |
 | **Policy Engine, Limits, Approvals & Audit** | `LIVE` | Pure deterministic Python engine, explicit state machine (`statemachine.py`), integer-paise arithmetic, and SHA-256 hash-chained SQLite `audit_log` |
-| **Utility Bill Settlement** | `SANDBOX` | Idempotent `MockLedger` with failure injection; no real money moves. Cashfree is not integrated (access & current contract unverified) |
+| **Bill Fetching** | `SIMULATED` / `LIVE` | `FakeBiller` reads the local `bills` table and demo catalog by default. Set `MUNSHI_BILLER_URL` + `MUNSHI_BILLER_API_KEY` to switch to `HttpBiller`, which calls a gateway implementing [`docs/BILLER_CONTRACT.md`](docs/BILLER_CONTRACT.md). No utility vendor is integrated |
+| **Utility Bill Settlement** | `SANDBOX` | Idempotent `PersistentLedger` (SQLite) with failure injection; no real money moves. Cashfree is not integrated (access & current contract unverified) |
 | **LPG Gas & Medicine Refill** | `SIMULATED` | Fixed synthetic prices (`₹1,100` gas cylinder; `₹380–₹640` medicines) proving capability-plugin extensibility |
 | **Telephony, WhatsApp & Telegram** | `NOT CONNECTED` | Explicit port stubs behind `NotifierPort`; the in-app **Rohit Phone Simulator** delivers voice-note receipts & approvals |
 
 See [docs/LIMITATIONS.md](docs/LIMITATIONS.md) for full disclosure of gaps and scope boundaries.
+
+### How bills are fetched
+
+1. The parent says the intent only (`"bijli ka bill bhar do"`). No amount is taken from speech.
+2. `PayBill.resolve()` asks the active biller adapter for the due bill. Default is `FakeBiller` (local `bills` table + demo catalog, labelled `SIMULATED`).
+3. The child can link an account and press **Sync bills** in the Family Console (`POST /api/console/bills/link`, `POST /api/console/bills/sync`).
+4. The amount is read back, then re-fetched right before execution. If the biller is down or the amount changed, the transaction is cancelled and nothing is charged.
+5. For a live gateway, set `MUNSHI_BILLER_URL` and `MUNSHI_BILLER_API_KEY`. The signed request/response contract is in [`docs/BILLER_CONTRACT.md`](docs/BILLER_CONTRACT.md).
 
 ---
 
@@ -382,7 +391,7 @@ erDiagram
 
 | Check / Metric | Latest Measured Result | Scope & Honest Caveat | Source |
 |---|---|---|---|
-| **Backend Unit, Property & Security Suite** | **78 / 78 passed** (`0` failed, 11 modules) | Covers policy boundaries (`Hypothesis`), paise math, state immutability, IDOR, PII scrubbing, HMAC replay, 200-call soak, & IST rollover | [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md) |
+| **Backend Unit, Property & Security Suite** | **100 / 100 passed** (`0` failed, 15 modules) | Covers policy boundaries (`Hypothesis`), paise math, state immutability, IDOR, PII scrubbing, HMAC replay, 200-call soak, & IST rollover | [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md) |
 | **Authored NLU Intent Baseline** | **150 / 150 (`100%`)** (`15/15` per intent) | 10 intents (`13` Devanagari, `137` Hinglish/English). Authored regression set — **not** open-world or dialect WER | [`docs/EVAL.md`](docs/EVAL.md) |
 | **In-Process 2-Turn Compute Latency** | **`4.68 ms` p50 · `16.11 ms` p95** (50 calls) | Includes NLU (`0.22 ms` p50), policy, resolve, read-back, confirmation, `MockLedger`, & audit writes. Excludes mic/browser ASR/TTS/network | [`scripts/measure_latency.py`](scripts/measure_latency.py) |
 | **Demo DB Reset Latency** | **`0.74 ms` p50 · `1.02 ms` max** | Resets 12 SQLite tables & seeds both families cleanly under `< 5s` budget | [`scripts/measure_latency.py`](scripts/measure_latency.py) |
@@ -475,6 +484,10 @@ curl -X POST http://127.0.0.1:8000/api/demo/reset
 | `POST /api/console/pause` | `X-Munshi-Token` | Instant kill switch (cancels pending tasks immediately; `/voice` supports `"Munshi ruk jao"`) |
 | `POST /api/console/limits/parse` &amp; `/confirm` | `X-Munshi-Token` | Voice-note limit parser + confirmation (`second_factor` enforced on limit increases) |
 | `GET /api/calls/{id}/trace` &amp; `GET /api/audit` | `X-Munshi-Token` | Full turn trace + SHA-256 chain integrity verification |
+| `POST /api/auth/login` & `/logout` | Phone + OTP | Hashed session token with TTL; legacy demo tokens stay behind `MUNSHI_ALLOW_DEMO_TOKENS` |
+| `POST /api/onboarding/family` | Public | Self-serve family creation with limits and a child session |
+| `GET /api/console/bills`, `POST /api/console/bills/sync`, `POST /api/console/bills/link` | `X-Munshi-Token` | Family-scoped bill list, sync from the active biller adapter, and account linking |
+| `GET /api/ready` & `GET /api/metrics` | Public / Admin | Readiness (DB + audit chain) and counters behind `MUNSHI_ADMIN_TOKEN` |
 | `POST /api/webhooks/payments` | `X-Munshi-Signature` | HMAC-SHA256 verified webhook handler with `event_id` replay protection |
 | `POST /api/demo/reset` | Demo helper | Restores synthetic Devi & Sharma families in `< 2 ms` |
 
@@ -501,6 +514,8 @@ MUNSHI/
 - [`docs/EVAL.md`](docs/EVAL.md) &amp; [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md) — Verified measurements & ID-by-ID coverage matrix
 - [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) &amp; [`docs/DECISIONS.md`](docs/DECISIONS.md) — Blunt gap disclosures & architectural decisions (`D-01..D-13`)
 - [`docs/DEMO.md`](docs/DEMO.md) — 3-minute live demo flow, fallback handling, and supported Hindi/Hinglish test phrases
+- [`docs/SCALE_PLAN.md`](docs/SCALE_PLAN.md) — CTO review: what shipped for scale, what stays gated on accounts/contracts, and the pilot roadmap
+- [`docs/BILLER_CONTRACT.md`](docs/BILLER_CONTRACT.md) — how bills are fetched today, the live gateway contract, and fail-closed behavior
 
 ---
 

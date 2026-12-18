@@ -54,6 +54,10 @@ export default function ConsoleView() {
   const [requiresSecond, setRequiresSecond] = useState(false);
   const [onboardMsg, setOnboardMsg] = useState<string | null>(null);
   const [pauseMsg, setPauseMsg] = useState<string | null>(null);
+  const [billMsg, setBillMsg] = useState<string | null>(null);
+  const [billBusy, setBillBusy] = useState(false);
+  const [linkBiller, setLinkBiller] = useState("mobile");
+  const [linkAccount, setLinkAccount] = useState("");
 
   const refresh = useCallback(async () => {
     try {
@@ -178,6 +182,37 @@ export default function ConsoleView() {
       );
     } finally {
       setBusy(false);
+    }
+  };
+
+  const syncBills = async () => {
+    setBillBusy(true);
+    setBillMsg(null);
+    try {
+      const result = await api.syncBills();
+      setBillMsg(`${result.synced} bill sync hue (${result.mode} · ${result.adapter}).`);
+      await refresh();
+    } catch (exc) {
+      setBillMsg(exc instanceof Error ? exc.message : "Bill sync fail ho gaya.");
+    } finally {
+      setBillBusy(false);
+    }
+  };
+
+  const linkBill = async () => {
+    setBillBusy(true);
+    setBillMsg(null);
+    try {
+      const result = await api.linkBill(linkBiller, linkAccount);
+      setBillMsg(
+        `${BILLER_LABELS[result.linked.biller] ?? result.linked.biller} account jud gaya (${result.linked.account_no}).`,
+      );
+      setLinkAccount("");
+      await refresh();
+    } catch (exc) {
+      setBillMsg(exc instanceof Error ? exc.message : "Account link nahi hua.");
+    } finally {
+      setBillBusy(false);
     }
   };
 
@@ -437,7 +472,7 @@ export default function ConsoleView() {
                     {BILLER_LABELS[bill.biller] ?? bill.biller} · {bill.account_no}
                     <br />
                     <span className="mono muted" style={{ fontSize: "0.62rem" }}>
-                      due {bill.due_date}
+                      due {bill.due_date} · {bill.source ?? "seed"}
                     </span>
                   </span>
                   <span className="leader" />
@@ -446,6 +481,67 @@ export default function ConsoleView() {
               ))}
             </div>
           )}
+          <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginTop: "0.6rem" }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void syncBills()}
+              disabled={billBusy}
+            >
+              {billBusy ? "Syncing…" : "Sync bills"}
+            </button>
+            <span className="stamp muted">
+              {data.modes.biller ?? "fake-biller"} · {data.modes.biller_mode ?? "SIMULATED"}
+            </span>
+          </div>
+          <div className="field" style={{ marginTop: "0.6rem" }}>
+            <label htmlFor="link-biller">Link a biller account</label>
+            <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap" }}>
+              <select
+                id="link-biller"
+                className="input"
+                value={linkBiller}
+                onChange={(event) => setLinkBiller(event.target.value)}
+                style={{ maxWidth: "7.5rem" }}
+              >
+                <option value="bijli">Bijli</option>
+                <option value="paani">Paani</option>
+                <option value="mobile">Mobile</option>
+              </select>
+              <input
+                className="input"
+                aria-label="Account number"
+                placeholder="Account no"
+                value={linkAccount}
+                onChange={(event) => setLinkAccount(event.target.value)}
+                style={{ maxWidth: "9rem" }}
+              />
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => void linkBill()}
+                disabled={billBusy || linkAccount.trim().length < 3}
+              >
+                Link
+              </button>
+            </div>
+          </div>
+          {billMsg ? <p className="empty-note" role="status">{billMsg}</p> : null}
+          {(data.bill_history ?? []).length > 0 ? (
+            <>
+              <hr className="rule" />
+              <span className="card-label">Paid bills</span>
+              {(data.bill_history ?? []).slice(0, 3).map((bill) => (
+                <div className="limit-row" key={bill.id}>
+                  <span>
+                    {BILLER_LABELS[bill.biller] ?? bill.biller} · {bill.account_no}
+                  </span>
+                  <span className="leader" />
+                  <span className="val">{rupees(bill.amount_paise)}</span>
+                </div>
+              ))}
+            </>
+          ) : null}
           <hr className="rule" />
           <div className="stamp-row">
             <ModeStamp mode={data.modes.payments.toUpperCase()} />
@@ -454,7 +550,8 @@ export default function ConsoleView() {
           </div>
           <p className="empty-note" style={{ marginTop: "0.5rem" }}>
             Gas aur dawai simulated hain. Bill payment bhi mock ledger par chalta hai — koi asli
-            paisa nahi.
+            paisa nahi. Live biller gateway tab chalta hai jab MUNSHI_BILLER_URL aur
+            MUNSHI_BILLER_API_KEY set hon.
           </p>
         </motion.section>
 

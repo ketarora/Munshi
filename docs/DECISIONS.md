@@ -107,3 +107,60 @@ manual/unrun in this pass; listed in `TEST_MATRIX.md`.
 
 **Decision:** all three are marked unverified; the demo does not build on them.
 **Why:** the team’s critique was correct; unverified claims are a judging risk.
+
+## D-14 — Child auth uses hashed session tokens; demo tokens are a flag
+
+**Decision:** `POST /api/auth/login` accepts the child phone plus a configured OTP
+and issues a `mns_` session token. Only its SHA-256 hash is stored, with a TTL.
+`POST /api/auth/logout` revokes it. Legacy `X-Munshi-Token` demo tokens still work
+while `MUNSHI_ALLOW_DEMO_TOKENS=true` (default for the demo).
+**Why:** the prototype shipped a fixed token to the browser. Sessions give
+revocation and expiry without breaking the demo.
+**Cost:** the OTP is still a config value, not an SMS provider; real OTP delivery
+needs a provider account and template approval.
+
+## D-15 — Self-serve family onboarding is an API
+
+**Decision:** `POST /api/onboarding/family` creates the family, parent, child,
+limits and a child session in one call; `/login` exposes it in the UI.
+**Why:** a product needs a way to add the second family without editing fixtures.
+**Cost:** no billing, KYC or multi-child support yet.
+
+## D-16 — Sandbox ledger and rate limits persist in SQLite
+
+**Decision:** `PersistentLedger` stores idempotency keys in `ledger_entries`;
+`DbRateLimiter` uses the `rate_events` table. Per-call turns acquire a lock.
+**Why:** in-memory idempotency and limits reset on restart and do not share state
+across workers. A double-tapped confirmation must not double-execute.
+**Cost:** writes go through the single SQLite lock; a Postgres repository is the
+next step for horizontal scale.
+
+## D-17 — Audit views are family-scoped; the chain stays global
+
+**Decision:** `/api/audit` and trace `audit_rows` filter by `audit_log.family_id`.
+`verify_audit()` still verifies the full chain.
+**Why:** one family token must never read another family’s events.
+**Cost:** older rows written before the migration keep a null `family_id` until
+rewritten; the demo reset rebuilds them.
+
+## D-19 — Bill fetching sits behind a biller adapter; revalidation fails closed
+
+**Decision:** `BillerPort` has `fetch_due`, `list_due` and `mark_paid`. The default
+`FakeBiller` is SIMULATED (local `bills` table + demo catalog). `HttpBiller` is
+LIVE only when `MUNSHI_BILLER_URL` and `MUNSHI_BILLER_API_KEY` are set and follows
+`docs/BILLER_CONTRACT.md` with HMAC-signed requests. If the biller cannot be
+reached at read-back confirmation or child approval, the transaction is cancelled
+with reason `revalidation_failed` and nothing is charged.
+**Why:** the amount must come from a trusted source, and a failed re-check must
+never fall back to a stale amount.
+**Cost:** no real utility vendor is integrated; the gateway contract is ours and
+needs a partner to implement it.
+
+## D-18 — Readiness, metrics and request ids
+
+**Decision:** `GET /api/ready` checks the database and audit chain;
+`GET /api/metrics` returns counters and adapter modes behind `MUNSHI_ADMIN_TOKEN`;
+every response carries `X-Request-ID` and `/api/*` requests log one JSON line.
+**Why:** a deployed service needs liveness, counters and a traceable request id.
+**Cost:** metrics are process-local counters from SQLite, not a Prometheus
+histogram; log shipping is still external.

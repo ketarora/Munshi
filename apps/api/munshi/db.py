@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import secrets
 import sqlite3
 import threading
 import uuid
+from datetime import timedelta
 from typing import Any, Iterable
 
 from .audit import GENESIS, ChainStatus, entry_hash, verify_rows
@@ -51,9 +54,21 @@ CREATE TABLE IF NOT EXISTS bills (
     account_no TEXT NOT NULL,
     amount_paise INTEGER NOT NULL,
     due_date TEXT NOT NULL,
-    paid INTEGER NOT NULL DEFAULT 0
+    paid INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'seed',
+    synced_at TEXT,
+    updated_at TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bills_family_biller ON bills(family_id, biller);
+
+CREATE TABLE IF NOT EXISTS bill_accounts (
+    id TEXT PRIMARY KEY,
+    family_id TEXT NOT NULL,
+    biller TEXT NOT NULL,
+    account_no TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bill_accounts_family_biller ON bill_accounts(family_id, biller);
 
 CREATE TABLE IF NOT EXISTS calls (
     id TEXT PRIMARY KEY,
@@ -125,7 +140,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
     event TEXT NOT NULL,
     payload TEXT NOT NULL,
     prev_hash TEXT NOT NULL,
-    hash TEXT NOT NULL
+    hash TEXT NOT NULL,
+    family_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS pending_limits (
@@ -139,6 +155,35 @@ CREATE TABLE IF NOT EXISTS webhook_events (
     event_id TEXT PRIMARY KEY,
     received_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    family_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_family ON sessions(family_id);
+
+CREATE TABLE IF NOT EXISTS ledger_entries (
+    idempotency_key TEXT PRIMARY KEY,
+    family_id TEXT NOT NULL,
+    capability TEXT NOT NULL,
+    payee TEXT NOT NULL,
+    amount_paise INTEGER NOT NULL,
+    reference TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_family ON ledger_entries(family_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS rate_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bucket_key TEXT NOT NULL,
+    happened_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rate_key ON rate_events(bucket_key, happened_at);
 """
 
 
@@ -151,17 +196,38 @@ class Database:
         self.clock = clock or SystemClock()
         self._lock = threading.RLock()
         self.path = path
-        self.conn = sqlite3.connect(path, check_same_thread=False)
+        self.conn = sqlite3.connect(path, check_same_thread=False, timeout=5.0)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.execute("PRAGMA busy_timeout = 5000")
         if path != ":memory:":
             self.conn.execute("PRAGMA journal_mode = WAL")
+            self.conn.execute("PRAGMA synchronous = NORMAL")
         self.init_schema()
 
     # ------------------------------------------------------------------ setup
     def init_schema(self) -> None:
         with self._lock:
             self.conn.executescript(SCHEMA)
+            # Lightweight forward migration for databases created before scale-up.
+            columns = {
+                row["name"] for row in self.conn.execute("PRAGMA table_info(audit_log)").fetchall()
+            }
+            if "family_id" not in columns:
+                self.conn.execute("ALTER TABLE audit_log ADD COLUMN family_id TEXT")
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_audit_family ON audit_log(family_id, seq)"
+            )
+            bill_columns = {
+                row["name"] for row in self.conn.execute("PRAGMA table_info(bills)").fetchall()
+            }
+            for column, ddl in (
+                ("source", "ALTER TABLE bills ADD COLUMN source TEXT NOT NULL DEFAULT 'seed'"),
+                ("synced_at", "ALTER TABLE bills ADD COLUMN synced_at TEXT"),
+                ("updated_at", "ALTER TABLE bills ADD COLUMN updated_at TEXT"),
+            ):
+                if column not in bill_columns:
+                    self.conn.execute(ddl)
             self.conn.commit()
 
     def close(self) -> None:
@@ -172,7 +238,8 @@ class Database:
         with self._lock:
             for table in (
                 "webhook_events", "pending_limits", "audit_log", "notifications", "approvals",
-                "transactions", "turns", "calls", "bills", "limits", "users", "families",
+                "transactions", "turns", "calls", "bills", "bill_accounts", "limits", "users", "families",
+                "sessions", "ledger_entries", "rate_events",
             ):
                 self.conn.execute(f"DELETE FROM {table}")
             self.conn.execute("DELETE FROM sqlite_sequence")
@@ -224,9 +291,9 @@ class Database:
             ]
             for row in bills:
                 self.conn.execute(
-                    "INSERT OR IGNORE INTO bills(id, family_id, biller, account_no, amount_paise, due_date, paid) "
-                    "VALUES (?,?,?,?,?,?,?)",
-                    row,
+                    "INSERT OR IGNORE INTO bills(id, family_id, biller, account_no, amount_paise, due_date, paid, "
+                    "source, synced_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (*row, "seed", now, now),
                 )
             self.conn.commit()
 
@@ -318,6 +385,14 @@ class Database:
             ).fetchone()
         return dict(row) if row else None
 
+    def bill_any(self, family_id: str, biller: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM bills WHERE family_id = ? AND biller = ?",
+                (family_id, biller),
+            ).fetchone()
+        return dict(row) if row else None
+
     def list_bills(self, family_id: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute(
@@ -325,10 +400,91 @@ class Database:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def list_bill_history(self, family_id: str, limit: int = 10) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM bills WHERE family_id = ? AND paid = 1 "
+                "ORDER BY COALESCE(updated_at, due_date) DESC LIMIT ?",
+                (family_id, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_bill(
+        self,
+        *,
+        family_id: str,
+        biller: str,
+        account_no: str,
+        amount_paise: int,
+        due_date: str,
+        source: str,
+        synced_at: str,
+        reset_paid: bool = False,
+    ) -> dict[str, Any]:
+        now = iso(self.clock.now())
+        with self._lock:
+            existing = self.conn.execute(
+                "SELECT * FROM bills WHERE family_id = ? AND biller = ?", (family_id, biller)
+            ).fetchone()
+            if existing:
+                if existing["paid"] and not reset_paid:
+                    return dict(existing)
+                self.conn.execute(
+                    "UPDATE bills SET account_no = ?, amount_paise = ?, due_date = ?, paid = ?, "
+                    "source = ?, synced_at = ?, updated_at = ? WHERE id = ?",
+                    (account_no, int(amount_paise), due_date, 0, source, synced_at, now, existing["id"]),
+                )
+                bill_id = existing["id"]
+            else:
+                bill_id = f"bill_{uuid.uuid4().hex[:10]}"
+                self.conn.execute(
+                    "INSERT INTO bills(id, family_id, biller, account_no, amount_paise, due_date, paid, "
+                    "source, synced_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (bill_id, family_id, biller, account_no, int(amount_paise), due_date, 0,
+                     source, synced_at, now),
+                )
+            self.conn.commit()
+        result = self.bill_any(family_id, biller)
+        assert result is not None
+        return result
+
     def mark_bill_paid(self, bill_id: str) -> None:
         with self._lock:
-            self.conn.execute("UPDATE bills SET paid = 1 WHERE id = ?", (bill_id,))
+            self.conn.execute(
+                "UPDATE bills SET paid = 1, updated_at = ? WHERE id = ?",
+                (iso(self.clock.now()), bill_id),
+            )
             self.conn.commit()
+
+    def link_bill_account(self, family_id: str, biller: str, account_no: str) -> dict[str, Any]:
+        now = iso(self.clock.now())
+        with self._lock:
+            existing = self.conn.execute(
+                "SELECT id FROM bill_accounts WHERE family_id = ? AND biller = ?", (family_id, biller)
+            ).fetchone()
+            if existing:
+                self.conn.execute(
+                    "UPDATE bill_accounts SET account_no = ?, created_at = ? WHERE id = ?",
+                    (account_no, now, existing["id"]),
+                )
+                account_id = existing["id"]
+            else:
+                account_id = f"bac_{uuid.uuid4().hex[:10]}"
+                self.conn.execute(
+                    "INSERT INTO bill_accounts(id, family_id, biller, account_no, created_at) "
+                    "VALUES (?,?,?,?,?)",
+                    (account_id, family_id, biller, account_no, now),
+                )
+            self.conn.commit()
+        return {"id": account_id, "family_id": family_id, "biller": biller,
+                "account_no": account_no, "created_at": now}
+
+    def list_bill_accounts(self, family_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM bill_accounts WHERE family_id = ? ORDER BY biller", (family_id,)
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     # ------------------------------------------------------------------- calls
     def create_call(
@@ -707,10 +863,229 @@ class Database:
             self.conn.commit()
             return cur.rowcount == 1
 
+    # --------------------------------------------------------------- families
+    def create_family(
+        self,
+        *,
+        family_id: str,
+        name: str,
+        child_token: str,
+        timezone: str,
+        parent_id: str,
+        parent_name: str,
+        parent_phone_hash: str,
+        child_id: str,
+        child_name: str,
+        child_phone_hash: str,
+        per_txn_cap: int,
+        daily_cap: int,
+        monthly_cap: int,
+        hard_ceiling: int,
+        capabilities_enabled: list[str],
+        allowlisted_payees: list[str],
+    ) -> dict[str, Any]:
+        now = iso(self.clock.now())
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO families(id, name, child_token, timezone, created_at) VALUES (?,?,?,?,?)",
+                (family_id, name, child_token, timezone, now),
+            )
+            for user_id, role, display, phone_hash in (
+                (parent_id, "parent", parent_name, parent_phone_hash),
+                (child_id, "child", child_name, child_phone_hash),
+            ):
+                self.conn.execute(
+                    "INSERT INTO users(id, family_id, role, display_name, phone_hash, channel_ids) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (user_id, family_id, role, display, phone_hash, _json({"telegram": None, "whatsapp": None})),
+                )
+            self.conn.execute(
+                "INSERT INTO limits(family_id, per_txn_cap, daily_cap, monthly_cap, hard_ceiling, "
+                "capabilities_enabled, allowlisted_payees, paused, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    family_id, int(per_txn_cap), int(daily_cap), int(monthly_cap), int(hard_ceiling),
+                    _json(capabilities_enabled), _json(allowlisted_payees), 0, now,
+                ),
+            )
+            self.conn.commit()
+        family = self.family(family_id)
+        assert family is not None
+        return family
+
+    # ---------------------------------------------------------------- sessions
+    @staticmethod
+    def _hash_token(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def create_session(
+        self, *, family_id: str, user_id: str, role: str, ttl_seconds: int
+    ) -> dict[str, Any]:
+        token = f"mns_{secrets.token_urlsafe(32)}"
+        now = self.clock.now()
+        created_at = iso(now)
+        expires_at = iso(now + timedelta(seconds=ttl_seconds))
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO sessions(token_hash, family_id, user_id, role, created_at, expires_at, revoked_at) "
+                "VALUES (?,?,?,?,?,?,NULL)",
+                (self._hash_token(token), family_id, user_id, role, created_at, expires_at),
+            )
+            self.conn.commit()
+        return {
+            "token": token, "family_id": family_id, "user_id": user_id, "role": role,
+            "created_at": created_at, "expires_at": expires_at,
+        }
+
+    def session(self, token: str) -> dict[str, Any] | None:
+        token_hash = self._hash_token(token)
+        now = self.clock.now()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM sessions WHERE token_hash = ?", (token_hash,)
+            ).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        data["token_hash"] = data.pop("token_hash")
+        if data["revoked_at"] or data["expires_at"] <= iso(now):
+            return None
+        return data
+
+    def revoke_session(self, token: str) -> bool:
+        token_hash = self._hash_token(token)
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
+                (iso(self.clock.now()), token_hash),
+            )
+            self.conn.commit()
+            return cur.rowcount == 1
+
+    def purge_expired_sessions(self) -> int:
+        with self._lock:
+            cur = self.conn.execute(
+                "DELETE FROM sessions WHERE expires_at <= ? OR revoked_at IS NOT NULL",
+                (iso(self.clock.now()),),
+            )
+            self.conn.commit()
+            return cur.rowcount
+
+    # ---------------------------------------------------------- rate limiting
+    def rate_hit(self, key: str, limit: int, window_seconds: int) -> bool:
+        """DB-backed sliding window. Shared by every worker on this database."""
+        now = self.clock.now()
+        cutoff = iso(now - timedelta(seconds=window_seconds))
+        with self._lock:
+            self.conn.execute("DELETE FROM rate_events WHERE happened_at <= ?", (cutoff,))
+            count = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM rate_events WHERE bucket_key = ? AND happened_at > ?",
+                (key, cutoff),
+            ).fetchone()["n"]
+            allowed = int(count) < limit
+            if allowed:
+                self.conn.execute(
+                    "INSERT INTO rate_events(bucket_key, happened_at) VALUES (?,?)",
+                    (key, iso(now)),
+                )
+            self.conn.commit()
+        return allowed
+
+    # -------------------------------------------------------- persistent ledger
+    def ledger_entry(self, idempotency_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM ledger_entries WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def record_ledger_entry(
+        self,
+        *,
+        idempotency_key: str,
+        family_id: str,
+        capability: str,
+        payee: str,
+        amount_paise: int,
+        reference: str,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO ledger_entries(idempotency_key, family_id, capability, payee, "
+                "amount_paise, reference, created_at) VALUES (?,?,?,?,?,?,?)",
+                (idempotency_key, family_id, capability, payee, int(amount_paise), reference,
+                 iso(self.clock.now())),
+            )
+            self.conn.commit()
+        row = self.ledger_entry(idempotency_key)
+        assert row is not None
+        return row
+
+    # ------------------------------------------------------------------ metrics
+    def metrics(self) -> dict[str, Any]:
+        with self._lock:
+            families = int(self.conn.execute("SELECT COUNT(*) AS n FROM families").fetchone()["n"])
+            calls = int(self.conn.execute("SELECT COUNT(*) AS n FROM calls").fetchone()["n"])
+            active_calls = int(
+                self.conn.execute("SELECT COUNT(*) AS n FROM calls WHERE status = 'active'").fetchone()["n"]
+            )
+            pending_approvals = int(
+                self.conn.execute("SELECT COUNT(*) AS n FROM approvals WHERE state = 'PENDING'").fetchone()["n"]
+            )
+            txn_rows = self.conn.execute(
+                "SELECT state, COUNT(*) AS n, COALESCE(SUM(amount_paise), 0) AS total "
+                "FROM transactions GROUP BY state"
+            ).fetchall()
+            audit_entries = int(self.conn.execute("SELECT COUNT(*) AS n FROM audit_log").fetchone()["n"])
+        by_state = {row["state"]: int(row["n"]) for row in txn_rows}
+        settled_paise = sum(int(row["total"]) for row in txn_rows if row["state"] == "SUCCEEDED")
+        return {
+            "families": families,
+            "calls": calls,
+            "active_calls": active_calls,
+            "transactions_by_state": by_state,
+            "settled_paise": settled_paise,
+            "pending_approvals": pending_approvals,
+            "audit_entries": audit_entries,
+        }
+
     # ------------------------------------------------------------------- audit
-    def audit(self, actor: str, event: str, payload: dict[str, Any], ts: str | None = None) -> int:
+    def _infer_family_id(self, payload: dict[str, Any]) -> str | None:
+        family_id = payload.get("family_id")
+        if isinstance(family_id, str) and family_id:
+            return family_id
+        for field_name, table in (
+            ("call_id", "calls"),
+            ("txn_id", "transactions"),
+            ("old_txn", "transactions"),
+        ):
+            value = payload.get(field_name)
+            if isinstance(value, str) and value:
+                row = self.conn.execute(
+                    f"SELECT family_id FROM {table} WHERE id = ?", (value,)
+                ).fetchone()
+                if row and row["family_id"]:
+                    return str(row["family_id"])
+        approval_id = payload.get("approval_id")
+        if isinstance(approval_id, str) and approval_id:
+            row = self.conn.execute(
+                "SELECT family_id FROM approvals WHERE id = ?", (approval_id,)
+            ).fetchone()
+            if row and row["family_id"]:
+                return str(row["family_id"])
+        return None
+
+    def audit(
+        self,
+        actor: str,
+        event: str,
+        payload: dict[str, Any],
+        ts: str | None = None,
+        *,
+        family_id: str | None = None,
+    ) -> int:
         ts = ts or iso(self.clock.now())
         with self._lock:
+            resolved_family = family_id or self._infer_family_id(payload)
             row = self.conn.execute(
                 "SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1"
             ).fetchone()
@@ -719,15 +1094,21 @@ class Database:
             payload_json = _json(payload)
             digest = entry_hash(next_seq, ts, actor, event, json.loads(payload_json), prev)
             self.conn.execute(
-                "INSERT INTO audit_log(seq, ts, actor, event, payload, prev_hash, hash) VALUES (?,?,?,?,?,?,?)",
-                (next_seq, ts, actor, event, payload_json, prev, digest),
+                "INSERT INTO audit_log(seq, ts, actor, event, payload, prev_hash, hash, family_id) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (next_seq, ts, actor, event, payload_json, prev, digest, resolved_family),
             )
             self.conn.commit()
         return next_seq
 
-    def audit_rows(self) -> list[dict[str, Any]]:
+    def audit_rows(self, family_id: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
-            rows = self.conn.execute("SELECT * FROM audit_log ORDER BY seq").fetchall()
+            if family_id is None:
+                rows = self.conn.execute("SELECT * FROM audit_log ORDER BY seq").fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM audit_log WHERE family_id = ? ORDER BY seq", (family_id,)
+                ).fetchall()
         out = []
         for row in rows:
             data = dict(row)

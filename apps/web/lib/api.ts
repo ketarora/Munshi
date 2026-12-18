@@ -10,6 +10,27 @@ function getApiBase(): string {
 export const CHILD_TOKEN = process.env.NEXT_PUBLIC_MUNSHI_TOKEN ?? "demo-child-token";
 export const PARENT_NUMBER = process.env.NEXT_PUBLIC_PARENT_NUMBER ?? "9812345678";
 
+const SESSION_KEY = "munshi.session.token";
+
+export function getSessionToken(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage.getItem(SESSION_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setSessionToken(token: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (token) window.localStorage.setItem(SESSION_KEY, token);
+    else window.localStorage.removeItem(SESSION_KEY);
+  } catch {
+    // storage unavailable (private mode) — fall back to demo token
+  }
+}
+
 export type Mode = "LIVE" | "SANDBOX" | "SIMULATED";
 
 export interface Limits {
@@ -73,7 +94,27 @@ export interface Bootstrap {
   spend: Spend;
   approvals: Approval[];
   ledger: Transaction[];
-  bills: { id: string; biller: string; account_no: string; amount_paise: number; due_date: string; paid: number }[];
+  bills: {
+    id: string;
+    biller: string;
+    account_no: string;
+    amount_paise: number;
+    due_date: string;
+    paid: number;
+    source?: string;
+    synced_at?: string | null;
+  }[];
+  bill_history?: {
+    id: string;
+    biller: string;
+    account_no: string;
+    amount_paise: number;
+    due_date: string;
+    paid: number;
+    source?: string;
+    updated_at?: string | null;
+  }[];
+  bill_accounts?: { id: string; biller: string; account_no: string; created_at: string }[];
   notifications: Notification[];
   callbacks: Notification[];
   calls: { id: string; started_at: string; status: string; family_id: string | null }[];
@@ -144,7 +185,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 function authHeaders(): Record<string, string> {
-  return { "X-Munshi-Token": CHILD_TOKEN };
+  return { "X-Munshi-Token": getSessionToken() ?? CHILD_TOKEN };
 }
 
 export const api = {
@@ -213,6 +254,63 @@ export const api = {
       method: "POST",
       headers: authHeaders(),
       body: JSON.stringify({ token, confirmed, second_factor: secondFactor ?? null }),
+    }),
+  login: (phone: string, otp: string) =>
+    request<{
+      token: string;
+      expires_at: string;
+      family: { id: string; name: string };
+      user: { id: string; name: string; role: string };
+    }>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ phone, otp }),
+    }),
+  logout: () =>
+    request<{ ok: boolean }>("/api/auth/logout", { method: "POST", headers: authHeaders() }),
+  me: () =>
+    request<{
+      family: { id: string; name: string };
+      user: { id: string | null; name: string; role: string };
+      auth_mode: string;
+      expires_at: string | null;
+    }>("/api/auth/me", { headers: authHeaders() }),
+  onboard: (payload: {
+    family_name: string;
+    parent_name: string;
+    parent_phone: string;
+    child_name: string;
+    child_phone: string;
+    monthly_rupees: number;
+    per_txn_rupees: number;
+  }) =>
+    request<{
+      family_id: string;
+      family_name: string;
+      parent: { name: string; masked: string };
+      child: { name: string; masked: string };
+      token: string;
+      expires_at: string;
+    }>("/api/onboarding/family", { method: "POST", body: JSON.stringify(payload) }),
+  syncBills: () =>
+    request<{
+      synced: number;
+      bills: Bootstrap["bills"];
+      adapter: string;
+      mode: Mode;
+      synced_at: string;
+    }>("/api/console/bills/sync", { method: "POST", headers: authHeaders() }),
+  linkBill: (biller: string, accountNo: string) =>
+    request<{
+      linked: { biller: string; account_no: string };
+      synced: number;
+      bills: Bootstrap["bills"];
+      adapter: string;
+      mode: Mode;
+      synced_at: string;
+    }>("/api/console/bills/link", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ biller, account_no: accountNo }),
     }),
   calls: () => request<{ calls: (TraceResponse["call"] & { turns: TraceResponse["turns"] })[] }>("/api/calls", { headers: authHeaders() }),
   trace: (callId: string) => request<TraceResponse>(`/api/calls/${callId}/trace`, { headers: authHeaders() }),

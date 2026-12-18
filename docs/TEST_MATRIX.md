@@ -3,7 +3,7 @@
 Status uses three words only: **covered** (automated and passing), **partial**
 (some behaviours covered, not the whole ID), or **not run** (no automated check).
 
-Last full run: `.venv/Scripts/python -m pytest` → **78 passed**; `apps/web` Playwright E2E + Axe (`npm run e2e`) → **passed** (`J1`–`J7`, `F-01`–`F-07`).
+Last full run: `.venv/Scripts/python -m pytest` → **100 passed**; `apps/web` Playwright E2E + Axe (`npm run e2e`) → **passed** (`J1`–`J7`, `F-01`–`F-07`) against both the local dev stack and the Docker Compose stack. `apps/web` `tsc --noEmit && npm run build` → passed with `/login` route.
 
 | ID | What it checks | Status | Where |
 |---|---|---|---|
@@ -86,12 +86,34 @@ Last full run: `.venv/Scripts/python -m pytest` → **78 passed**; `apps/web` Pl
 | D-02 | Real-device 5× | **not run** | no telephony |
 | D-03 | Offline fallback video | **not run** | manual |
 | D-04 | Stranger completes J1 from README | **not run** | manual |
+| AU-01 | Child login issues hashed session; logout revokes it | **covered** | `tests/test_scale.py` |
+| AU-02 | Login attempts are rate limited | **covered** | `tests/test_scale.py` |
+| AU-03 | Demo tokens can be disabled by env flag | **covered** | `tests/test_scale.py` |
+| ON-01 | Self-serve family onboarding creates a working family | **covered** | `tests/test_scale.py` |
+| ON-02 | Bad onboarding input (phone, duplicate, caps) rejected | **covered** | `tests/test_scale.py` |
+| X-08 | Audit views are tenant-scoped | **covered** | `tests/test_scale.py` |
+| X-09 | DB rate limiter shared across instances | **covered** | `tests/test_scale.py` |
+| M-07 | Persistent ledger idempotency survives restart | **covered** | `tests/test_scale.py` |
+| R-06 | `/api/ready` and admin-gated `/api/metrics` | **covered** | `tests/test_scale.py` |
+| R-07 | Request id header and env-driven settings | **covered** | `tests/test_scale.py` |
+| C-11 | Concurrent confirm on one call executes once | **covered** | `tests/test_scale.py` |
+| B-01 | Bill sync returns due bills and writes an audit event | **covered** | `tests/test_bills.py` |
+| B-02 | Link account creates a demo bill; parent can pay it; paid history updates | **covered** | `tests/test_bills.py` |
+| B-03 | Unknown biller and bad account number rejected | **covered** | `tests/test_bills.py` |
+| B-04 | Bills and accounts are tenant-scoped | **covered** | `tests/test_bills.py` |
+| B-05 | Live HTTP biller syncs with a valid HMAC signature | **covered** | `tests/test_bills.py` |
+| B-06 | Biller gateway failure degrades honestly (503 + degraded trace) | **covered** | `tests/test_bills.py` |
+| B-07 | Malformed biller payload rejected | **covered** | `tests/test_bills.py` |
+| B-08 | Biller down at confirmation or approval fails closed | **covered** | `tests/test_bills.py` |
+| B-09 | A database from the earlier schema migrates cleanly on open | **covered** | `tests/test_bills.py` |
+| X-10 | Local-network CORS preflight from the browser is allowed | **covered** | `tests/test_scale.py` |
+| D-02 | Docker Compose stack builds, runs healthy, and passes smoke + Playwright E2E | **covered (local machine)** | `docker compose up -d`, `scripts/smoke_live.py`, `apps/web/tests/e2e.mjs` |
 
 ## Known gaps
 
 - Automated visual diff snapshots (`F-09`), Lighthouse budgets (`F-10`), and `pip-audit` (`X-07`).
 - Mutation testing (`mutmut`) on the Policy Engine.
-- Docker build/run execution and a genuinely fresh-clone verification on a second machine.
+- A genuinely fresh-clone verification on a second machine (Docker was verified on the development laptop only).
 - Dialect ASR accuracy (`EVAL.md`) and real telephony / WhatsApp / Cashfree credentials.
 
 These are gaps, not passes. The product surfaces the corresponding honesty labels.
