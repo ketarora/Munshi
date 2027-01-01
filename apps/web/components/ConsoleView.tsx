@@ -58,11 +58,25 @@ export default function ConsoleView() {
   const [billBusy, setBillBusy] = useState(false);
   const [linkBiller, setLinkBiller] = useState("mobile");
   const [linkAccount, setLinkAccount] = useState("");
+  const [catalog, setCatalog] = useState<
+    { code: string; category: string; name: string; region: string; demo_paise: number; params: { key: string; label: string; pattern: string; placeholder: string }[] }[]
+  >([]);
+  const [bbpsCode, setBbpsCode] = useState("MSEDCL");
+  const [bbpsNickname, setBbpsNickname] = useState("");
+  const [bbpsParams, setBbpsParams] = useState<Record<string, string>>({});
+  const [bbpsMsg, setBbpsMsg] = useState<string | null>(null);
+  const [benName, setBenName] = useState("");
+  const [benLabel, setBenLabel] = useState("");
+  const [benUpi, setBenUpi] = useState("");
+  const [benPerTxn, setBenPerTxn] = useState("1000");
+  const [benDaily, setBenDaily] = useState("2000");
+  const [benMsg, setBenMsg] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
-      const snapshot = await api.bootstrap();
+      const [snapshot, cat] = await Promise.all([api.bootstrap(), api.billerCatalog()]);
       setData(snapshot);
+      setCatalog(cat.catalog);
       setError(null);
     } catch (exc) {
       setError(
@@ -211,6 +225,49 @@ export default function ConsoleView() {
       await refresh();
     } catch (exc) {
       setBillMsg(exc instanceof Error ? exc.message : "Account link nahi hua.");
+    } finally {
+      setBillBusy(false);
+    }
+  };
+
+  const addBbpsBiller = async () => {
+    setBillBusy(true);
+    setBbpsMsg(null);
+    try {
+      const res = await api.addFamilyBiller({
+        biller_code: bbpsCode,
+        nickname: bbpsNickname,
+        customer_params: bbpsParams,
+      });
+      setBbpsMsg(`${res.biller.nickname} (${res.biller.biller_code}) jud gaya.`);
+      setBbpsNickname("");
+      setBbpsParams({});
+      await refresh();
+    } catch (exc) {
+      setBbpsMsg(exc instanceof Error ? exc.message : "Meter nahi jud paya.");
+    } finally {
+      setBillBusy(false);
+    }
+  };
+
+  const addSavedBeneficiary = async () => {
+    setBillBusy(true);
+    setBenMsg(null);
+    try {
+      const res = await api.addBeneficiary({
+        name: benName,
+        label: benLabel,
+        upi_id: benUpi,
+        per_txn_cap_rupees: Number(benPerTxn) || 1000,
+        daily_cap_rupees: Number(benDaily) || 2000,
+      });
+      setBenMsg(`${res.beneficiary.name} (${res.beneficiary.label}) allowlist ho gaye.`);
+      setBenName("");
+      setBenLabel("");
+      setBenUpi("");
+      await refresh();
+    } catch (exc) {
+      setBenMsg(exc instanceof Error ? exc.message : "Beneficiary nahi jud paya.");
     } finally {
       setBillBusy(false);
     }
@@ -553,6 +610,169 @@ export default function ConsoleView() {
             paisa nahi. Live biller gateway tab chalta hai jab MUNSHI_BILLER_URL aur
             MUNSHI_BILLER_API_KEY set hon.
           </p>
+        </motion.section>
+
+        <motion.section
+          className="card col-6"
+          aria-label="BBPS meters and multi-board billers"
+          variants={cardVariant}
+          initial="hidden"
+          animate="visible"
+          custom={3.2}
+        >
+          <span className="card-label">Demo BBPS-style meters</span>
+          <h2>Multi-board billers</h2>
+          <p className="card-sub">
+            Demo catalog (SIMULATED). Har board ke liye alag meter details lagti hain.
+            Koi real board ya BBPS gateway nahi juda.
+          </p>
+          {(data.family_billers ?? []).length === 0 ? (
+            <p className="empty-note">Koi custom meter nahi juda. Neeche board chunein.</p>
+          ) : (
+            (data.family_billers ?? []).map((fb) => (
+              <div className="limit-row" key={fb.id}>
+                <span>
+                  {fb.nickname} ({fb.biller_code})
+                </span>
+                <span className="leader" />
+                <span className="val">{rupees(fb.amount_paise)}</span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ marginLeft: "0.5rem" }}
+                  onClick={() => void api.deleteFamilyBiller(fb.id).then(refresh)}
+                >
+                  Hataayein
+                </button>
+              </div>
+            ))
+          )}
+          <div className="field" style={{ marginTop: "0.7rem" }}>
+            <label htmlFor="bbps-board">Electricity / Utility board</label>
+            <select
+              id="bbps-board"
+              className="input"
+              value={bbpsCode}
+              onChange={(e) => {
+                setBbpsCode(e.target.value);
+                setBbpsParams({});
+              }}
+            >
+              {catalog.map((c) => (
+                <option key={c.code} value={c.code}>
+                  {c.name} · {c.region}
+                </option>
+              ))}
+            </select>
+            <input
+              className="input"
+              style={{ marginTop: "0.4rem" }}
+              placeholder="Nickname (jaise Ghar ka Bijli)"
+              value={bbpsNickname}
+              onChange={(e) => setBbpsNickname(e.target.value)}
+            />
+            {(catalog.find((c) => c.code === bbpsCode)?.params ?? []).map((p) => (
+              <input
+                key={p.key}
+                className="input"
+                style={{ marginTop: "0.4rem" }}
+                placeholder={`${p.label} (e.g. ${p.placeholder})`}
+                value={bbpsParams[p.key] ?? ""}
+                onChange={(e) => setBbpsParams((prev) => ({ ...prev, [p.key]: e.target.value }))}
+              />
+            ))}
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              style={{ marginTop: "0.5rem" }}
+              disabled={billBusy || !bbpsNickname.trim()}
+              onClick={() => void addBbpsBiller()}
+            >
+              Meter jodein
+            </button>
+          </div>
+          {bbpsMsg ? <p className="empty-note" role="status">{bbpsMsg}</p> : null}
+        </motion.section>
+
+        <motion.section
+          className="card col-6"
+          aria-label="Saved family beneficiaries"
+          variants={cardVariant}
+          initial="hidden"
+          animate="visible"
+          custom={3.4}
+        >
+          <span className="card-label">Saved payees</span>
+          <h2>Allowlisted beneficiaries</h2>
+          <p className="card-sub">
+            Sirf yahan jude naam ko paise ja sakte hain. Transfer SIMULATED hai; real
+            UPI/IMPS nahi juda. Har naam ka per-txn aur daily cap lagta hai.
+          </p>
+          {(data.beneficiaries ?? []).length === 0 ? (
+            <p className="empty-note">Koi beneficiary nahi juda. Naam + role ke saath jodein (jaise Ramu · Dudhwala).</p>
+          ) : (
+            (data.beneficiaries ?? []).map((b) => (
+              <div className="limit-row" key={b.id}>
+                <span>
+                  {b.name} ({b.label}) · {b.upi_id}
+                </span>
+                <span className="leader" />
+                <span className="val">{rupees(b.per_txn_cap)}/txn</span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ marginLeft: "0.5rem" }}
+                  onClick={() => void api.deleteBeneficiary(b.id).then(refresh)}
+                >
+                  Hataayein
+                </button>
+              </div>
+            ))
+          )}
+          <div className="field" style={{ marginTop: "0.7rem" }}>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.4rem" }}>
+              <input
+                className="input"
+                placeholder="Name (jaise Ramu)"
+                value={benName}
+                onChange={(e) => setBenName(e.target.value)}
+              />
+              <input
+                className="input"
+                placeholder="Role (jaise Dudhwala)"
+                value={benLabel}
+                onChange={(e) => setBenLabel(e.target.value)}
+              />
+              <input
+                className="input"
+                placeholder="UPI ID (ramu@okaxis)"
+                value={benUpi}
+                onChange={(e) => setBenUpi(e.target.value)}
+              />
+              <input
+                className="input"
+                placeholder="Per-txn cap (₹)"
+                value={benPerTxn}
+                onChange={(e) => setBenPerTxn(e.target.value)}
+              />
+              <input
+                className="input"
+                placeholder="Daily cap (₹)"
+                value={benDaily}
+                onChange={(e) => setBenDaily(e.target.value)}
+              />
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              style={{ marginTop: "0.5rem" }}
+              disabled={billBusy || !benName.trim() || !benLabel.trim() || !benUpi.trim()}
+              onClick={() => void addSavedBeneficiary()}
+            >
+              Beneficiary jodein
+            </button>
+          </div>
+          {benMsg ? <p className="empty-note" role="status">{benMsg}</p> : null}
         </motion.section>
 
         <motion.section

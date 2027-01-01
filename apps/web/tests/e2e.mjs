@@ -106,8 +106,16 @@ async function run() {
     await snap(page, "02-call-stage-j1");
 
     // F-01: J3 Unsupported Transfer refused
-    await page.getByRole("button", { name: "रामू को 5,000 भेज दे (J3)" }).click();
+    await page.getByRole("button", { name: "कल्लू को 5,000 भेज दे (J3)" }).click();
     await page.waitForFunction(() => (document.body.textContent ?? "").includes("kisi ko paise bhej nahi sakta"));
+
+    // Saved-payee disambiguation: two Ramus, choose one by keypad, then confirm
+    await page.getByRole("button", { name: "Ramu ko ₹500 (demo)" }).click();
+    await page.waitForFunction(() => (document.body.textContent ?? "").includes("Ramu (Dudhwala)"));
+    await page.getByRole("button", { name: /1 · Ramu \(Dudhwala\)/ }).click();
+    await page.waitForFunction(() => (document.body.textContent ?? "").includes("bhej doon"));
+    await page.getByRole("button", { name: "हाँ", exact: true }).click();
+    await page.waitForFunction(() => (document.body.textContent ?? "").includes("Ho gaya"));
 
     // F-01 & F-02: J2 New Payee -> Child Approval on Phone Simulator
     await page.getByRole("button", { name: "पानी का बिल (J2 · Approval)" }).click();
@@ -132,6 +140,17 @@ async function run() {
     const consoleText = (await page.locator("body").textContent()) ?? "";
     assert(consoleText.includes("Bijli bill") && consoleText.includes("Paani bill"), "Ledger rows missing");
     assert(consoleText.toUpperCase().includes("SIMULATED"), "Mode stamp missing on ledger");
+    assert(consoleText.includes("Ramu (Dudhwala)") && consoleText.includes("Ramu (Driver)"), "Saved beneficiaries missing");
+    assert(consoleText.includes("Demo catalog (SIMULATED)"), "BBPS demo catalog label missing");
+
+    // Add a board meter from the console form
+    await page.locator("#bbps-board").selectOption("MSEDCL");
+    await page.getByPlaceholder("Nickname (jaise Ghar ka Bijli)").fill("Ghar ka Bijli");
+    await page.getByPlaceholder(/Consumer Number/).fill("170001234567");
+    await page.getByPlaceholder(/Billing Unit/).fill("4110");
+    await page.getByRole("button", { name: "Meter jodein" }).click();
+    await page.waitForFunction(() => (document.body.textContent ?? "").includes("jud gaya"));
+    assert(((await page.locator("body").textContent()) ?? "").includes("Ghar ka Bijli (MSEDCL)"), "Saved meter missing");
 
     // Onboarding voice note parse -> readback -> confirm (J6)
     await page.getByRole("button", { name: "Samjho" }).click();

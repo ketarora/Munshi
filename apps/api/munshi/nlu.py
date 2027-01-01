@@ -102,9 +102,15 @@ class RuleUnderstanding:
         messaging = any(w in norm for w in ("message", "msg", "bata", "bol", "sandesh", "keh"))
         if any(marker in norm for marker in TRANSFER_MARKERS) and not messaging:
             payee = self._transfer_payee(norm)
+            amount_rupees = self._transfer_amount(norm)
+            slots: dict[str, Any] = {}
+            if payee:
+                slots["payee"] = payee
+            if amount_rupees is not None:
+                slots["amount_rupees"] = amount_rupees
             return Proposal(
                 intent="unsupported_transfer",
-                slots={"payee": payee} if payee else {},
+                slots=slots,
                 confidence=0.92,
                 language_detected=lang,
             )
@@ -186,6 +192,15 @@ class RuleUnderstanding:
         for biller, words in BILLER_WORDS.items():
             if any(word in norm for word in words):
                 return biller
+        return None
+
+    @staticmethod
+    def _transfer_amount(norm: str) -> int | None:
+        cleaned = norm.replace(",", "")
+        match = re.search(r"\b(\d{1,6})\b", cleaned)
+        if match:
+            val = int(match.group(1))
+            return val if val > 0 else None
         return None
 
     @staticmethod

@@ -115,6 +115,24 @@ export interface Bootstrap {
     updated_at?: string | null;
   }[];
   bill_accounts?: { id: string; biller: string; account_no: string; created_at: string }[];
+  family_billers?: {
+    id: string;
+    category: string;
+    biller_code: string;
+    nickname: string;
+    customer_params: Record<string, string>;
+    amount_paise: number;
+    due_date: string;
+    paid: number;
+  }[];
+  beneficiaries?: {
+    id: string;
+    name: string;
+    label: string;
+    upi_id: string;
+    per_txn_cap: number;
+    daily_cap: number;
+  }[];
   notifications: Notification[];
   callbacks: Notification[];
   calls: { id: string; started_at: string; status: string; family_id: string | null }[];
@@ -132,6 +150,7 @@ export interface TurnResponse {
     proposal?: { intent: string; slots: Record<string, unknown>; confidence: number; language_detected: string };
     policy?: { decision: string; rule: string; reason: string; input?: Record<string, unknown> } | null;
     resolved?: { capability: string; amount_paise: number | null; payee: string | null; description: string };
+    disambiguation?: { kind: string; options: { id: string; title: string; category?: string }[] };
     execution?: { txn_id: string; state: string; amount_paise: number | null; reference: string };
     mode?: Record<string, string>;
     degraded?: boolean;
@@ -311,6 +330,50 @@ export const api = {
       method: "POST",
       headers: authHeaders(),
       body: JSON.stringify({ biller, account_no: accountNo }),
+    }),
+  billerCatalog: () =>
+    request<{
+      catalog: {
+        code: string;
+        category: string;
+        name: string;
+        region: string;
+        demo_paise: number;
+        params: { key: string; label: string; pattern: string; placeholder: string }[];
+      }[];
+    }>("/api/billers/catalog"),
+  addFamilyBiller: (payload: {
+    biller_code: string;
+    nickname: string;
+    customer_params: Record<string, string>;
+    amount_rupees?: number;
+  }) =>
+    request<{ biller: NonNullable<Bootstrap["family_billers"]>[number] }>("/api/console/billers", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify(payload),
+    }),
+  deleteFamilyBiller: (id: string) =>
+    request<{ deleted: boolean; id: string }>(`/api/console/billers/${id}`, {
+      method: "DELETE",
+      headers: authHeaders(),
+    }),
+  addBeneficiary: (payload: {
+    name: string;
+    label: string;
+    upi_id: string;
+    per_txn_cap_rupees: number;
+    daily_cap_rupees: number;
+  }) =>
+    request<{ beneficiary: NonNullable<Bootstrap["beneficiaries"]>[number] }>("/api/console/beneficiaries", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify(payload),
+    }),
+  deleteBeneficiary: (id: string) =>
+    request<{ deleted: boolean; id: string }>(`/api/console/beneficiaries/${id}`, {
+      method: "DELETE",
+      headers: authHeaders(),
     }),
   calls: () => request<{ calls: (TraceResponse["call"] & { turns: TraceResponse["turns"] })[] }>("/api/calls", { headers: authHeaders() }),
   trace: (callId: string) => request<TraceResponse>(`/api/calls/${callId}/trace`, { headers: authHeaders() }),

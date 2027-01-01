@@ -70,6 +70,33 @@ CREATE TABLE IF NOT EXISTS bill_accounts (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bill_accounts_family_biller ON bill_accounts(family_id, biller);
 
+CREATE TABLE IF NOT EXISTS family_beneficiaries (
+    id TEXT PRIMARY KEY,
+    family_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    label TEXT NOT NULL,
+    upi_id TEXT NOT NULL,
+    per_txn_cap INTEGER NOT NULL,
+    daily_cap INTEGER NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_beneficiaries_family ON family_beneficiaries(family_id);
+
+CREATE TABLE IF NOT EXISTS family_billers (
+    id TEXT PRIMARY KEY,
+    family_id TEXT NOT NULL,
+    category TEXT NOT NULL,
+    biller_code TEXT NOT NULL,
+    nickname TEXT NOT NULL,
+    customer_params_json TEXT NOT NULL,
+    amount_paise INTEGER NOT NULL DEFAULT 0,
+    due_date TEXT NOT NULL DEFAULT '',
+    paid INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_family_billers_family ON family_billers(family_id, category);
+
 CREATE TABLE IF NOT EXISTS calls (
     id TEXT PRIMARY KEY,
     family_id TEXT,
@@ -238,7 +265,8 @@ class Database:
         with self._lock:
             for table in (
                 "webhook_events", "pending_limits", "audit_log", "notifications", "approvals",
-                "transactions", "turns", "calls", "bills", "bill_accounts", "limits", "users", "families",
+                "transactions", "turns", "calls", "bills", "bill_accounts",
+                "family_billers", "family_beneficiaries", "limits", "users", "families",
                 "sessions", "ledger_entries", "rate_events",
             ):
                 self.conn.execute(f"DELETE FROM {table}")
@@ -294,6 +322,18 @@ class Database:
                     "INSERT OR IGNORE INTO bills(id, family_id, biller, account_no, amount_paise, due_date, paid, "
                     "source, synced_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (*row, "seed", now, now),
+                )
+            # Two saved payees with the same first name, so the demo can show
+            # disambiguation out of the box. Transfers stay SIMULATED.
+            beneficiaries = [
+                ("ben_ramu_milk", "fam_devi", "Ramu", "Dudhwala", "ramu.milk@okaxis", 100000, 200000),
+                ("ben_ramu_driver", "fam_devi", "Ramu", "Driver", "ramu.driver@okicici", 150000, 300000),
+            ]
+            for ben_id, family_id, name, label, upi_id, per_txn, daily in beneficiaries:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO family_beneficiaries(id, family_id, name, label, upi_id, "
+                    "per_txn_cap, daily_cap, active, created_at) VALUES (?,?,?,?,?,?,?,1,?)",
+                    (ben_id, family_id, name, label, upi_id, per_txn, daily, now),
                 )
             self.conn.commit()
 
@@ -478,6 +518,160 @@ class Database:
             self.conn.commit()
         return {"id": account_id, "family_id": family_id, "biller": biller,
                 "account_no": account_no, "created_at": now}
+
+    # ------------------------------------------------- beneficiaries & billers
+    def list_beneficiaries(self, family_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM family_beneficiaries WHERE family_id = ? AND active = 1 ORDER BY created_at, rowid",
+                (family_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def beneficiary(self, family_id: str, beneficiary_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM family_beneficiaries WHERE family_id = ? AND id = ? AND active = 1",
+                (family_id, beneficiary_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def find_beneficiaries(self, family_id: str, query: str) -> list[dict[str, Any]]:
+        q = (query or "").strip().lower()
+        if not q:
+            return []
+        matches: list[dict[str, Any]] = []
+        for row in self.list_beneficiaries(family_id):
+            hay = f"{row['name']} {row['label']}".lower()
+            if q in hay:
+                matches.append(row)
+        return matches
+
+    def upsert_beneficiary(
+        self,
+        *,
+        family_id: str,
+        name: str,
+        label: str,
+        upi_id: str,
+        per_txn_cap: int,
+        daily_cap: int,
+    ) -> dict[str, Any]:
+        now = iso(self.clock.now())
+        ben_id = f"ben_{uuid.uuid4().hex[:10]}"
+        with self._lock:
+            existing = self.conn.execute(
+                "SELECT id FROM family_beneficiaries WHERE family_id = ? AND lower(name) = lower(?) AND lower(label) = lower(?) AND active = 1",
+                (family_id, name, label),
+            ).fetchone()
+            if existing:
+                ben_id = existing["id"]
+                self.conn.execute(
+                    "UPDATE family_beneficiaries SET upi_id = ?, per_txn_cap = ?, daily_cap = ? WHERE id = ?",
+                    (upi_id, int(per_txn_cap), int(daily_cap), ben_id),
+                )
+            else:
+                self.conn.execute(
+                    "INSERT INTO family_beneficiaries(id, family_id, name, label, upi_id, per_txn_cap, daily_cap, active, created_at) "
+                    "VALUES (?,?,?,?,?,?,?,1,?)",
+                    (ben_id, family_id, name.strip(), label.strip(), upi_id.strip(), int(per_txn_cap), int(daily_cap), now),
+                )
+            self.conn.commit()
+        result = self.beneficiary(family_id, ben_id)
+        assert result is not None
+        return result
+
+    def delete_beneficiary(self, family_id: str, beneficiary_id: str) -> bool:
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE family_beneficiaries SET active = 0 WHERE family_id = ? AND id = ?",
+                (family_id, beneficiary_id),
+            )
+            self.conn.commit()
+        return cur.rowcount > 0
+
+    def list_family_billers(
+        self, family_id: str, *, category: str | None = None, include_paid: bool = False
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM family_billers WHERE family_id = ?"
+        params: list[Any] = [family_id]
+        if category:
+            sql += " AND category = ?"
+            params.append(category.strip().lower())
+        if not include_paid:
+            sql += " AND paid = 0"
+        sql += " ORDER BY created_at, rowid"
+        with self._lock:
+            rows = self.conn.execute(sql, tuple(params)).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["customer_params"] = json.loads(item.pop("customer_params_json") or "{}")
+            out.append(item)
+        return out
+
+    def family_biller(self, family_id: str, biller_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM family_billers WHERE family_id = ? AND id = ?",
+                (family_id, biller_id),
+            ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["customer_params"] = json.loads(item.pop("customer_params_json") or "{}")
+        return item
+
+    def add_family_biller(
+        self,
+        *,
+        family_id: str,
+        category: str,
+        biller_code: str,
+        nickname: str,
+        customer_params: dict[str, str],
+        amount_paise: int,
+        due_date: str,
+    ) -> dict[str, Any]:
+        now = iso(self.clock.now())
+        fb_id = f"fb_{uuid.uuid4().hex[:10]}"
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO family_billers(id, family_id, category, biller_code, nickname, customer_params_json, amount_paise, due_date, paid, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,0,?)",
+                (
+                    fb_id,
+                    family_id,
+                    category.strip().lower(),
+                    biller_code.strip().upper(),
+                    nickname.strip(),
+                    _json(customer_params),
+                    int(amount_paise),
+                    due_date,
+                    now,
+                ),
+            )
+            self.conn.commit()
+        result = self.family_biller(family_id, fb_id)
+        assert result is not None
+        return result
+
+    def mark_family_biller_paid(self, family_id: str, biller_id: str) -> None:
+        with self._lock:
+            self.conn.execute(
+                "UPDATE family_billers SET paid = 1 WHERE family_id = ? AND id = ?",
+                (family_id, biller_id),
+            )
+            self.conn.commit()
+
+    def delete_family_biller(self, family_id: str, biller_id: str) -> bool:
+        with self._lock:
+            cur = self.conn.execute(
+                "DELETE FROM family_billers WHERE family_id = ? AND id = ?",
+                (family_id, biller_id),
+            )
+            self.conn.commit()
+        return cur.rowcount > 0
 
     def list_bill_accounts(self, family_id: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -703,6 +897,18 @@ class Database:
                 "SELECT COALESCE(SUM(amount_paise), 0) AS total FROM transactions "
                 "WHERE family_id = ? AND state = 'SUCCEEDED' AND updated_at >= ? AND updated_at < ?",
                 (family_id, start, end),
+            ).fetchone()
+        return int(row["total"])
+
+    def spend_between_payee(
+        self, family_id: str, capability: str, payee: str, start: str, end: str
+    ) -> int:
+        """Sandbox ledger spend for one capability + payee in a time window."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COALESCE(SUM(amount_paise), 0) AS total FROM ledger_entries "
+                "WHERE family_id = ? AND capability = ? AND payee = ? AND created_at >= ? AND created_at < ?",
+                (family_id, capability, payee, start, end),
             ).fetchone()
         return int(row["total"])
 

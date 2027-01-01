@@ -59,7 +59,7 @@ def test_c02b_child_approval_round_trip_deny(orch: Orchestrator, db: Database, p
 
 def test_c03_unsupported_transfer_creates_no_transaction(orch: Orchestrator, db: Database) -> None:
     call_id = start_parent_call(orch)
-    outcome = orch.handle_turn(call_id, "ramu ko 5000 bhej de")
+    outcome = orch.handle_turn(call_id, "kallu ko 5000 bhej de")
     assert outcome.decision == "REJECT"
     assert "kisi ko paise bhej nahi sakta" in outcome.reply
     assert db.transactions("fam_devi") == []

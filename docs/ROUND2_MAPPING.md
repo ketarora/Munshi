@@ -26,6 +26,8 @@ be fetched and linked, and the ledger and rate limits survive a restart.
 | Shared rate limits | Login attempts and call turns use DB-backed sliding windows (`rate_events`). A per-call lock serialises turns. | `db.py` (`rate_hit`), `orchestrator.py` | `tests/test_scale.py` |
 | Tenant-scoped audit | `/api/audit` and trace `audit_rows` return only the caller's family rows. The global hash chain is still verified end to end. | `service.py`, `db.py` | `tests/test_scale.py` |
 | Ops endpoints | `GET /api/ready` checks DB and audit chain; `GET /api/metrics` needs `MUNSHI_ADMIN_TOKEN`; every response has `X-Request-ID` and `/api/*` logs one JSON line. | `service.py`, `run.py` | `tests/test_scale.py` |
+| Saved beneficiaries (allowlisted transfers) | Child saves a payee (name, role label, UPI ID as text, per-txn cap, daily cap) in the console. "Ramu ko 500 bhejo" matches saved payees only; two matches ask the parent to choose by voice or DTMF; one match goes to read-back and child approval over caps. Charged on `PersistentLedger` (SIMULATED). | `capabilities/pay_beneficiary.py`, `orchestrator.py`, `policy.py`, `db.py`, `ConsoleView.tsx` | `tests/test_disambiguation_and_bbps.py` T-02, T-04, T-05 |
+| Multi-board meters (demo BBPS-style catalog) | Six demo boards with their own customer parameter fields. The child saves a meter (validated params, nickname). Several meters in one category ask the parent to choose. Saved meters replace the legacy demo bill for that category. SIMULATED demo catalog, not real BBPS. | `rupeepay.py` (`BBPS_BILLER_CATALOG`), `capabilities/pay_bill.py`, `orchestrator.py`, `ConsoleView.tsx` | `tests/test_disambiguation_and_bbps.py` T-01, T-03 |
 | Docker one-command stack | `docker compose up --build` builds API and web images, waits for API health, and serves the full app on ports 8000 and 3000. | `docker-compose.yml`, `apps/api/Dockerfile`, `apps/web/Dockerfile` | `scripts/smoke_live.py`, `apps/web/tests/e2e.mjs` |
 
 ## 3. Which modules serve the problem
@@ -54,11 +56,15 @@ proposal schema and NLU, add utterances and tests. No core rewrite is needed.
 - The login OTP is a configured value (`MUNSHI_LOGIN_OTP`), not an SMS provider.
 - No telephony, WhatsApp or Telegram; the child side is a browser simulator.
 - Gas and medicine remain simulated fixed-price capabilities.
+- Saved-beneficiary transfers (for example to "Ramu") are SIMULATED on the sandbox
+  ledger. No real UPI/IMPS is connected and the amount is spoken by the parent.
+- The BBPS-style meter catalog is demo metadata (SIMULATED). No real board or BBPS
+  gateway is connected.
 - See `docs/LIMITATIONS.md` for the full list of gaps.
 
 ## 5. Verification
 
-- `.venv/Scripts/python -m pytest -q -p no:warnings` → 100 passed.
+- `.venv/Scripts/python -m pytest -q -p no:warnings` → 106 passed.
 - `scripts/smoke_live.py` → 19/19 checks passed against local, Docker and the
   deployed API.
 - `apps/web` Playwright E2E + Axe + 360px check → passed against local, Docker

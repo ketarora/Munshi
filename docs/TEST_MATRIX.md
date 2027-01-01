@@ -3,7 +3,7 @@
 Status uses three words only: **covered** (automated and passing), **partial**
 (some behaviours covered, not the whole ID), or **not run** (no automated check).
 
-Last full run: `.venv/Scripts/python -m pytest` → **100 passed**; `apps/web` Playwright E2E + Axe (`npm run e2e`) → **passed** (`J1`–`J7`, `F-01`–`F-07`) against both the local dev stack and the Docker Compose stack. `apps/web` `tsc --noEmit && npm run build` → passed with `/login` route.
+Last full run: `.venv/Scripts/python -m pytest` → **106 passed**; `apps/web` Playwright E2E + Axe (`npm run e2e`) → **passed** (`J1`–`J7`, `F-01`–`F-07`) against both the local dev stack and the Docker Compose stack. `apps/web` `tsc --noEmit && npm run build` → passed with `/login` route.
 
 | ID | What it checks | Status | Where |
 |---|---|---|---|
@@ -72,7 +72,7 @@ Last full run: `.venv/Scripts/python -m pytest` → **100 passed**; `apps/web` P
 | R-03 | Chaos adapter failure + recovery | covered | `tests/test_nonfunctional.py` |
 | R-04 | Reset idempotent, < 5s | covered | `tests/test_nonfunctional.py` |
 | R-05 | Repo has a fresh-clone path | **partial** | files + README asserted; not run from a clean machine |
-| F-01 | J1–J7 through the browser | **covered** | `apps/web/tests/e2e.mjs` (J1, J2, J3, J5, J6, J7 + DTMF + Reset) |
+| F-01 | J1–J7 through the browser | **covered** | `apps/web/tests/e2e.mjs` (J1, J2, J3, J5, J6, J7 + Ramu disambiguation + BBPS meter add + DTMF + Reset) |
 | F-02 | Child approval updates console live | **covered** | `apps/web/tests/e2e.mjs` + API tests |
 | F-03 | Pause immediate everywhere | **covered** | `apps/web/tests/e2e.mjs` (switch blocks parent call immediately) |
 | F-04 | LIVE/SANDBOX/SIMULATED badges | **covered** | `apps/web/tests/e2e.mjs` (footer + ledger mode stamps asserted) |
@@ -107,6 +107,12 @@ Last full run: `.venv/Scripts/python -m pytest` → **100 passed**; `apps/web` P
 | B-08 | Biller down at confirmation or approval fails closed | **covered** | `tests/test_bills.py` |
 | B-09 | A database from the earlier schema migrates cleanly on open | **covered** | `tests/test_bills.py` |
 | X-10 | Local-network CORS preflight from the browser is allowed | **covered** | `tests/test_scale.py` |
+| T-01 | BBPS-style demo catalog lists boards; bad meter parameters rejected; valid meter saved | **covered** | `tests/test_disambiguation_and_bbps.py` |
+| T-02 | Two saved Ramus ask to choose; DTMF picks one; per-txn cap asks the child; unknown payee refused | **covered** | `tests/test_disambiguation_and_bbps.py`, `apps/web/tests/e2e.mjs` |
+| T-03 | Two bijli meters ask to choose; paid meters do not fall back to the legacy demo bill | **covered** | `tests/test_disambiguation_and_bbps.py` |
+| T-04 | Saved beneficiary per-transaction and daily caps enforced; daily cap asks the child | **covered** | `tests/test_disambiguation_and_bbps.py` |
+| T-05 | Saved billers/beneficiaries are tenant-scoped (IDOR delete returns 404) | **covered** | `tests/test_disambiguation_and_bbps.py` |
+| T-06 | Repeating an ambiguous name never auto-picks an option; the role label selects one Ramu | **covered** | `tests/test_disambiguation_and_bbps.py` |
 | D-02 | Docker Compose stack builds, runs healthy, and passes smoke + Playwright E2E | **covered (local machine)** | `docker compose up -d`, `scripts/smoke_live.py`, `apps/web/tests/e2e.mjs` |
 
 ## Known gaps

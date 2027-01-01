@@ -24,6 +24,7 @@ from .domain import TxnState
 from .errors import MunshiError
 from .orchestrator import Orchestrator
 from .privacy import hash_phone, mask_phone, normalise_phone
+from .rupeepay import BBPS_BILLER_CATALOG
 
 logger = logging.getLogger("munshi.api")
 
@@ -73,6 +74,21 @@ class LoginIn(BaseModel):
 class BillLinkIn(BaseModel):
     biller: str = Field(min_length=1, max_length=20)
     account_no: str = Field(min_length=3, max_length=24)
+
+
+class FamilyBillerIn(BaseModel):
+    biller_code: str = Field(min_length=2, max_length=32)
+    nickname: str = Field(min_length=1, max_length=80)
+    customer_params: dict[str, str] = Field(default_factory=dict)
+    amount_rupees: int | None = Field(default=None, ge=1, le=100000)
+
+
+class BeneficiaryIn(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    label: str = Field(min_length=1, max_length=80)
+    upi_id: str = Field(min_length=5, max_length=80)
+    per_txn_cap_rupees: int = Field(ge=1, le=50000)
+    daily_cap_rupees: int = Field(ge=1, le=100000)
 
 
 class OnboardIn(BaseModel):
@@ -391,8 +407,12 @@ def create_app(
 
     @app.post("/api/calls/{call_id}/dtmf")
     def dtmf(call_id: str, payload: DtmfIn) -> dict[str, Any]:
-        mapping = {"1": "haan", "2": "nahi", "*": "phir bolo"}
-        text = mapping.get(payload.key)
+        call = db.call(call_id)
+        if call and call["meta"].get("awaiting") == "disambiguation" and payload.key in {"1", "2", "3", "4", "5"}:
+            text: str | None = payload.key
+        else:
+            mapping = {"1": "haan", "2": "nahi", "*": "phir bolo"}
+            text = mapping.get(payload.key)
         if text is None:
             raise HTTPException(status_code=422, detail="Unsupported key")
         outcome = orchestrator.handle_turn(call_id, text)
@@ -495,6 +515,59 @@ def create_app(
     ) -> dict[str, Any]:
         family = family_or_401(x_munshi_token)
         return orchestrator.link_bill_account(family["id"], payload.biller, payload.account_no)
+
+    @app.get("/api/billers/catalog")
+    def billers_catalog() -> dict[str, Any]:
+        return {"catalog": list(BBPS_BILLER_CATALOG.values())}
+
+    @app.post("/api/console/billers")
+    def add_family_biller(
+        payload: FamilyBillerIn, x_munshi_token: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        family = family_or_401(x_munshi_token)
+        biller = orchestrator.add_family_biller(
+            family["id"],
+            biller_code=payload.biller_code,
+            nickname=payload.nickname,
+            customer_params=payload.customer_params,
+            amount_rupees=payload.amount_rupees,
+        )
+        return {"biller": biller}
+
+    @app.delete("/api/console/billers/{biller_id}")
+    def delete_family_biller(
+        biller_id: str, x_munshi_token: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        family = family_or_401(x_munshi_token)
+        removed = db.delete_family_biller(family["id"], biller_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail="Biller not found")
+        return {"deleted": True, "id": biller_id}
+
+    @app.post("/api/console/beneficiaries")
+    def add_beneficiary(
+        payload: BeneficiaryIn, x_munshi_token: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        family = family_or_401(x_munshi_token)
+        ben = orchestrator.add_family_beneficiary(
+            family["id"],
+            name=payload.name,
+            label=payload.label,
+            upi_id=payload.upi_id,
+            per_txn_cap_rupees=payload.per_txn_cap_rupees,
+            daily_cap_rupees=payload.daily_cap_rupees,
+        )
+        return {"beneficiary": ben}
+
+    @app.delete("/api/console/beneficiaries/{beneficiary_id}")
+    def delete_beneficiary(
+        beneficiary_id: str, x_munshi_token: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        family = family_or_401(x_munshi_token)
+        removed = db.delete_beneficiary(family["id"], beneficiary_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail="Beneficiary not found")
+        return {"deleted": True, "id": beneficiary_id}
 
     @app.get("/api/calls")
     def list_calls(x_munshi_token: str | None = Header(default=None), limit: int = 12) -> dict[str, Any]:

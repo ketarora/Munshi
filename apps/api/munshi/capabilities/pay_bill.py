@@ -32,9 +32,32 @@ class PayBill:
         return Mode.SIMULATED
 
     def resolve(self, slots: dict[str, Any], ctx: CapabilityContext) -> ResolvedAction:
+        family_biller_id = str(slots.get("family_biller_id") or "").strip()
+        if family_biller_id:
+            fb = ctx.db.family_biller(ctx.family_id, family_biller_id)
+            if not fb or fb.get("paid"):
+                raise BillNotFound("no unpaid bill for selected meter")
+            return ResolvedAction(
+                capability=self.name,
+                description=f"{fb['nickname']} ({fb['biller_code']})",
+                amount_paise=int(fb["amount_paise"]),
+                payee=fb["category"],
+                detail={
+                    "family_biller_id": fb["id"],
+                    "biller_code": fb["biller_code"],
+                    "nickname": fb["nickname"],
+                    "customer_params": fb["customer_params"],
+                    "due_date": fb["due_date"],
+                    "slots": {"biller": fb["category"], "family_biller_id": fb["id"]},
+                },
+            )
         biller = str(slots.get("biller") or "").strip().lower()
         if not biller:
             raise BillNotFound("no biller selected")
+        # Saved family meters take over their category. Do not fall back to the
+        # legacy demo bill after the saved meters are paid.
+        if ctx.db.list_family_billers(ctx.family_id, category=biller, include_paid=True):
+            raise BillNotFound(f"no unpaid {biller} meter for {ctx.family_id}")
         bill = ctx.biller.fetch_due(ctx.family_id, biller)
         row = ctx.db.bill(ctx.family_id, biller)
         return ResolvedAction(
@@ -63,6 +86,10 @@ class PayBill:
             description=resolved.description,
         )
         if result.ok:
+            family_biller_id = resolved.detail.get("family_biller_id")
+            if family_biller_id:
+                ctx.db.mark_family_biller_paid(ctx.family_id, str(family_biller_id))
+                return result
             try:
                 ctx.biller.mark_paid(ctx.family_id, resolved.payee)
             except Exception:
@@ -75,7 +102,8 @@ class PayBill:
 
     def describe_for_speech(self, resolved: ResolvedAction, lang: str = "hi") -> str:
         amount = speak_amount(resolved.amount_paise or 0, lang)
-        label = BILLER_LABELS.get(resolved.payee or "", resolved.description)
+        nickname = resolved.detail.get("nickname")
+        label = nickname or BILLER_LABELS.get(resolved.payee or "", resolved.description)
         if lang.startswith("en"):
             return f"{label} bill, {amount}. Shall I pay it?"
         return f"{label} ka bill, {amount}. Bhar doon?"

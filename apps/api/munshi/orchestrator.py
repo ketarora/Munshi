@@ -47,12 +47,12 @@ from .ports import (
     UnderstandingPort,
 )
 from .privacy import hash_phone
-from .rupeepay import BILLER_CATALOG
+from .rupeepay import BBPS_BILLER_CATALOG, BILLER_CATALOG
 from .statemachine import assert_transition, is_terminal
 
-MONEY_INTENTS = {"pay_bill", "book_gas_cylinder", "refill_medicine"}
+MONEY_INTENTS = {"pay_bill", "pay_beneficiary", "book_gas_cylinder", "refill_medicine"}
 ALL_INTENTS = {
-    "pay_bill", "book_gas_cylinder", "refill_medicine", "message_child",
+    "pay_bill", "pay_beneficiary", "book_gas_cylinder", "refill_medicine", "message_child",
     "affirm", "deny", "repeat", "help", "pause", "unsupported_transfer", "unclear",
 }
 
@@ -278,7 +278,7 @@ class Orchestrator:
         if not self.registry.has(proposal.intent) and proposal.intent in MONEY_INTENTS:
             proposal = Proposal(intent="unclear", confidence=0.1, language_detected=proposal.language_detected)
 
-        outcome = self._route(call, meta, proposal, trace)
+        outcome = self._route(call, meta, proposal, trace, raw_text=text or "")
         self._save_turn(call_id, idx, text or "", asr_confidence, proposal, outcome.decision,
                         outcome.reply, trace)
         meta["last_reply"] = outcome.reply
@@ -593,7 +593,16 @@ class Orchestrator:
         spent_today, spent_month = self._spend(family)
         approvals = self.db.approvals(family_id, limit=12)
         txns = self.db.transactions(family_id, limit=25)
-        bills = self.db.list_bills(family_id)
+        family_billers = self.db.list_family_billers(family_id)
+        custom_categories = {
+            fb["category"]
+            for fb in self.db.list_family_billers(family_id, include_paid=True)
+        }
+        # Legacy demo bills are hidden while a saved meter owns that category.
+        bills = [
+            bill for bill in self.db.list_bills(family_id)
+            if bill["biller"] not in custom_categories
+        ]
         bill_history = self.db.list_bill_history(family_id, limit=10)
         bill_accounts = self.db.list_bill_accounts(family_id)
         calls = self.db.list_calls(family_id, limit=8)
@@ -614,6 +623,8 @@ class Orchestrator:
             "bills": bills,
             "bill_history": bill_history,
             "bill_accounts": bill_accounts,
+            "family_billers": family_billers,
+            "beneficiaries": self.db.list_beneficiaries(family_id),
             "notifications": self.db.notifications(family_id, limit=20, channel="child_simulator"),
             "callbacks": self.db.notifications(family_id, limit=20, channel="call_callback"),
             "calls": calls,
@@ -643,7 +654,10 @@ class Orchestrator:
         trace["proposal"] = proposal.to_dict()
         return proposal
 
-    def _route(self, call: dict[str, Any], meta: dict[str, Any], proposal: Proposal, trace: dict[str, Any]) -> Outcome:
+    def _route(
+        self, call: dict[str, Any], meta: dict[str, Any], proposal: Proposal,
+        trace: dict[str, Any], *, raw_text: str = "",
+    ) -> Outcome:
         family_id = call["family_id"]
         lang = meta.get("lang", "hi")
         awaiting = meta.get("awaiting")
@@ -655,6 +669,12 @@ class Orchestrator:
                 "Main is number par koi kaam nahi kar sakta. Kripya ghar ke kisi member se baat karein.",
                 "REJECT", lang,
             )
+
+        if awaiting == "disambiguation" and meta.get("disambiguation"):
+            return self._handle_disambiguation_reply(call, meta, proposal, trace, raw_text)
+
+        if awaiting == "beneficiary_amount" and meta.get("pending_beneficiary"):
+            return self._handle_beneficiary_amount_reply(call, meta, proposal, trace, raw_text)
 
         if awaiting == "readback" and pending_txn:
             if proposal.intent == "affirm":
@@ -697,10 +717,59 @@ class Orchestrator:
                 self.db.set_transaction_state(pending_txn["id"], TxnState.CANCELLED, reason="replaced_by_new_request")
                 meta.update({"awaiting": None, "pending_txn": None})
                 lead = "Pehla kaam chhod diya. "
+            if proposal.intent == "pay_bill" and proposal.slots.get("biller") and not proposal.slots.get("family_biller_id"):
+                fb_list = self.db.list_family_billers(family_id, category=str(proposal.slots["biller"]))
+                if len(fb_list) == 1:
+                    slots = dict(proposal.slots)
+                    slots["family_biller_id"] = fb_list[0]["id"]
+                    proposal = Proposal(
+                        intent="pay_bill", slots=slots, confidence=proposal.confidence,
+                        language_detected=proposal.language_detected,
+                    )
+                elif len(fb_list) >= 2:
+                    return self._start_disambiguation(
+                        call, meta, trace, kind="biller",
+                        options=[
+                            {"id": fb["id"], "category": fb["category"], "title": f"{fb['nickname']} ({fb['biller_code']})"}
+                            for fb in fb_list
+                        ],
+                        extra={"category": proposal.slots["biller"]},
+                        noun=f"{proposal.slots['biller']} meter",
+                    )
             return self._handle_money(call, meta, proposal, trace, lead=lead)
         if proposal.intent == "message_child":
             return self._handle_message(call, meta, proposal, trace)
         if proposal.intent == "unsupported_transfer":
+            payee_q = proposal.slots.get("payee")
+            if payee_q:
+                matches = self.db.find_beneficiaries(family_id, str(payee_q))
+                if len(matches) >= 2:
+                    return self._start_disambiguation(
+                        call, meta, trace, kind="beneficiary",
+                        options=[
+                            {"id": b["id"], "title": f"{b['name']} ({b['label']})" if b.get("label") else b["name"]}
+                            for b in matches
+                        ],
+                        extra={"amount_rupees": proposal.slots.get("amount_rupees")},
+                        noun=str(payee_q).title(),
+                    )
+                if len(matches) == 1:
+                    ben = matches[0]
+                    amt = proposal.slots.get("amount_rupees")
+                    if amt:
+                        ben_proposal = Proposal(
+                            intent="pay_beneficiary",
+                            slots={"beneficiary_id": ben["id"], "amount_rupees": int(amt)},
+                            confidence=0.94,
+                            language_detected=lang,
+                        )
+                        return self._handle_money(call, meta, ben_proposal, trace, lead="")
+                    meta.update({
+                        "awaiting": "beneficiary_amount",
+                        "pending_beneficiary": {"id": ben["id"], "title": f"{ben['name']} ({ben['label']})"},
+                        "clarify_count": 0,
+                    })
+                    return Outcome(f"{ben['name']} ({ben['label']}) ko kitne rupaye bhejne hain?", "CLARIFY", lang)
             self._safe_notify_child(
                 family_id, "unsupported_request",
                 "Amma ne kisi ko paise bhejne ko kaha. Munshi ne mana kar diya; koi payment nahi hua.",
@@ -778,19 +847,32 @@ class Orchestrator:
             "payee": resolved.payee, "description": resolved.description,
         }
         spent_today, spent_month = self._spend(family)
+        effective_per_txn_cap = int(limits["per_txn_cap"])
+        effective_allowlist = list(limits["allowlisted_payees"])
+        effective_cap_enabled = cap.name in limits["capabilities_enabled"]
+        ben_daily_cap: int | None = None
+        ben_spent_today = 0
+        if cap.name == "pay_beneficiary":
+            ben_cap = int(resolved.detail.get("beneficiary_per_txn_cap") or effective_per_txn_cap)
+            effective_per_txn_cap = min(effective_per_txn_cap, ben_cap)
+            ben_daily_cap = int(resolved.detail.get("beneficiary_daily_cap") or limits["daily_cap"])
+            ben_spent_today = self._spend_for_payee(family, cap.name, resolved.payee)
+            if resolved.payee and resolved.payee not in effective_allowlist:
+                effective_allowlist.append(resolved.payee)
+            effective_cap_enabled = True
         request = PolicyRequest(
             caller_verified=bool(meta.get("verified", True)),
             paused=bool(limits["paused"]),
             capability=cap.name,
-            capability_enabled=cap.name in limits["capabilities_enabled"],
+            capability_enabled=effective_cap_enabled,
             intent_confidence=proposal.confidence,
             confidence_threshold=self.settings.confidence_threshold,
             clarification_count=int(meta.get("clarify_count", 0)),
             max_clarifications=self.settings.max_clarifications,
             amount_paise=resolved.amount_paise if resolved.amount_paise is not None else 0,
             payee=resolved.payee,
-            allowlisted_payees=tuple(limits["allowlisted_payees"]),
-            per_txn_cap=int(limits["per_txn_cap"]),
+            allowlisted_payees=tuple(effective_allowlist),
+            per_txn_cap=effective_per_txn_cap,
             hard_ceiling=int(limits["hard_ceiling"]),
             daily_cap=int(limits["daily_cap"]),
             monthly_cap=int(limits["monthly_cap"]),
@@ -800,17 +882,23 @@ class Orchestrator:
                 family_id, call["id"], cap.name, resolved.payee, resolved.amount_paise
             ),
             requires_money=cap.requires_money,
+            beneficiary_daily_cap=ben_daily_cap,
+            beneficiary_spent_today=ben_spent_today,
         )
         result: PolicyResult = evaluate(request)
+        policy_input: dict[str, Any] = {
+            "amount_paise": request.amount_paise, "payee": request.payee,
+            "spent_today": spent_today, "spent_this_month": spent_month,
+            "per_txn_cap": request.per_txn_cap, "daily_cap": request.daily_cap,
+            "monthly_cap": request.monthly_cap, "hard_ceiling": request.hard_ceiling,
+            "confidence": round(proposal.confidence, 3),
+        }
+        if ben_daily_cap is not None:
+            policy_input["beneficiary_daily_cap"] = ben_daily_cap
+            policy_input["beneficiary_spent_today"] = ben_spent_today
         trace["policy"] = {
             "decision": result.decision.value, "rule": result.rule, "reason": result.reason,
-            "input": {
-                "amount_paise": request.amount_paise, "payee": request.payee,
-                "spent_today": spent_today, "spent_this_month": spent_month,
-                "per_txn_cap": request.per_txn_cap, "daily_cap": request.daily_cap,
-                "monthly_cap": request.monthly_cap, "hard_ceiling": request.hard_ceiling,
-                "confidence": round(proposal.confidence, 3),
-            },
+            "input": policy_input,
         }
         self.db.audit(
             "policy", "policy.decision",
@@ -878,6 +966,200 @@ class Orchestrator:
         meta.update({"awaiting": "readback", "pending_txn": txn["id"], "clarify_count": 0})
         self.db.audit("txn", "txn.readback", {"txn_id": txn["id"], "amount_paise": resolved.amount_paise})
         return Outcome(lead + cap.describe_for_speech(resolved, lang), "AUTO_EXECUTE", lang, txn=txn)
+
+    def _start_disambiguation(
+        self,
+        call: dict[str, Any],
+        meta: dict[str, Any],
+        trace: dict[str, Any],
+        *,
+        kind: str,
+        options: list[dict[str, Any]],
+        extra: dict[str, Any],
+        noun: str,
+    ) -> Outcome:
+        lang = meta.get("lang", "hi")
+        opts = options[:5]
+        meta.update({
+            "awaiting": "disambiguation",
+            "disambiguation": {"kind": kind, "options": opts, "extra": extra, "noun": noun},
+            "clarify_count": 0,
+        })
+        self.db.audit(
+            "understanding", "disambiguation.asked",
+            {"call_id": call["id"], "kind": kind, "count": len(opts)},
+        )
+        parts = [f"{idx} dabaayein {opt['title']} ke liye" for idx, opt in enumerate(opts, start=1)]
+        reply = f"Aapke paas {len(opts)} {noun} hain: " + ", ".join(parts) + "."
+        trace["disambiguation"] = {"kind": kind, "options": opts}
+        return Outcome(reply, "CLARIFY", lang)
+
+    def _handle_disambiguation_reply(
+        self, call: dict[str, Any], meta: dict[str, Any], proposal: Proposal,
+        trace: dict[str, Any], raw_text: str,
+    ) -> Outcome:
+        lang = meta.get("lang", "hi")
+        state = meta.get("disambiguation") or {}
+        options = state.get("options") or []
+        kind = state.get("kind")
+        extra = state.get("extra") or {}
+
+        if proposal.intent in {"deny", "pause"}:
+            meta.update({"awaiting": None, "disambiguation": None, "clarify_count": 0})
+            return Outcome("Theek hai, nahi kar raha. Kuch aur karna hai?", "REJECT", lang)
+
+        norm = (raw_text or "").lower().strip()
+        chosen: dict[str, Any] | None = None
+        word_map = {1: ("1", "ek", "pehla", "first", "one"), 2: ("2", "do", "dusra", "second", "two"),
+                    3: ("3", "teen", "teesra", "third", "three"), 4: ("4", "char", "fourth", "four"),
+                    5: ("5", "paanch", "fifth", "five")}
+        tokens = set(re.findall(r"[a-z0-9\u0900-\u097F]+", norm))
+        for idx, opt in enumerate(options, start=1):
+            if tokens & set(word_map.get(idx, ())):
+                chosen = opt
+                break
+        if chosen is None:
+            # Only a distinguishing word may select an option. Words shared by
+            # every option (the common name, e.g. "Ramu") never pick one.
+            option_tokens = [
+                {w for w in re.findall(r"[a-z0-9]+", opt["title"].lower()) if len(w) >= 3}
+                for opt in options
+            ]
+            shared = set.intersection(*option_tokens) if option_tokens else set()
+            for opt, words in zip(options, option_tokens):
+                if (words - shared) & tokens:
+                    chosen = opt
+                    break
+
+        if chosen is None:
+            count = int(meta.get("clarify_count", 0)) + 1
+            if count > self.settings.max_clarifications:
+                meta.update({"awaiting": None, "disambiguation": None, "clarify_count": 0})
+                self._safe_notify_child(
+                    call["family_id"], "clarify_escalation",
+                    "Amma option chunn nahi paayin, isliye kuch nahi kiya.",
+                )
+                return Outcome("Main beta ko bata deta hoon. Woh aapko call karega.", "ESCALATE_TO_CHILD", lang)
+            meta["clarify_count"] = count
+            parts = [f"{idx} dabaayein {opt['title']} ke liye" for idx, opt in enumerate(options, start=1)]
+            return Outcome("Samajh nahi aaya. " + ", ".join(parts) + ".", "CLARIFY", lang)
+
+        meta.update({"awaiting": None, "disambiguation": None, "clarify_count": 0})
+        self.db.audit(
+            "understanding", "disambiguation.resolved",
+            {"call_id": call["id"], "kind": kind, "selected_id": chosen["id"], "title": chosen["title"]},
+        )
+        if kind == "biller":
+            next_prop = Proposal(
+                intent="pay_bill",
+                slots={"biller": chosen["category"], "family_biller_id": chosen["id"]},
+                confidence=0.96,
+                language_detected=lang,
+            )
+            return self._handle_money(call, meta, next_prop, trace, lead="")
+
+        amount_rupees = extra.get("amount_rupees")
+        if amount_rupees:
+            next_prop = Proposal(
+                intent="pay_beneficiary",
+                slots={"beneficiary_id": chosen["id"], "amount_rupees": int(amount_rupees)},
+                confidence=0.96,
+                language_detected=lang,
+            )
+            return self._handle_money(call, meta, next_prop, trace, lead="")
+        meta.update({"awaiting": "beneficiary_amount", "pending_beneficiary": chosen, "clarify_count": 0})
+        return Outcome(f"{chosen['title']} ko kitne rupaye bhejne hain?", "CLARIFY", lang)
+
+    def _handle_beneficiary_amount_reply(
+        self, call: dict[str, Any], meta: dict[str, Any], proposal: Proposal,
+        trace: dict[str, Any], raw_text: str,
+    ) -> Outcome:
+        lang = meta.get("lang", "hi")
+        if proposal.intent in {"deny", "pause"}:
+            meta.update({"awaiting": None, "pending_beneficiary": None, "clarify_count": 0})
+            return Outcome("Theek hai, nahi kar raha. Kuch aur karna hai?", "REJECT", lang)
+        match = re.search(r"\b(\d{1,6})\b", (raw_text or "").replace(",", ""))
+        if not match or int(match.group(1)) <= 0:
+            return Outcome("Kitne rupaye bhejne hain? Number boliye, jaise 500.", "CLARIFY", lang)
+        chosen = meta["pending_beneficiary"]
+        meta.update({"awaiting": None, "pending_beneficiary": None, "clarify_count": 0})
+        next_prop = Proposal(
+            intent="pay_beneficiary",
+            slots={"beneficiary_id": chosen["id"], "amount_rupees": int(match.group(1))},
+            confidence=0.95,
+            language_detected=lang,
+        )
+        return self._handle_money(call, meta, next_prop, trace, lead="")
+
+    def add_family_biller(
+        self,
+        family_id: str,
+        *,
+        biller_code: str,
+        nickname: str,
+        customer_params: dict[str, str],
+        amount_rupees: int | None = None,
+    ) -> dict[str, Any]:
+        if not self.db.family(family_id):
+            raise Forbidden("unknown family")
+        code = (biller_code or "").strip().upper()
+        spec = BBPS_BILLER_CATALOG.get(code)
+        if not spec:
+            raise InvalidInput(f"Unknown biller code: {code}")
+        nick = (nickname or "").strip()
+        if not nick:
+            raise InvalidInput("Nickname zaroori hai (jaise 'Ghar ka Bijli').")
+        cleaned_params: dict[str, str] = {}
+        for p in spec["params"]:
+            val = str((customer_params or {}).get(p["key"]) or "").strip()
+            if not re.fullmatch(p["pattern"], val):
+                raise InvalidInput(f"Invalid {p['label']}")
+            cleaned_params[p["key"]] = val
+        amount_paise = rupees_to_paise(amount_rupees) if amount_rupees else int(spec["demo_paise"])
+        due_date = (self.clock.now() + timedelta(days=5)).strftime("%Y-%m-%d")
+        row = self.db.add_family_biller(
+            family_id=family_id,
+            category=spec["category"],
+            biller_code=code,
+            nickname=nick,
+            customer_params=cleaned_params,
+            amount_paise=amount_paise,
+            due_date=due_date,
+        )
+        self.db.audit("child", "biller.added", {"family_id": family_id, "biller_code": code, "biller_id": row["id"]})
+        return row
+
+    def add_family_beneficiary(
+        self,
+        family_id: str,
+        *,
+        name: str,
+        label: str,
+        upi_id: str,
+        per_txn_cap_rupees: int,
+        daily_cap_rupees: int,
+    ) -> dict[str, Any]:
+        if not self.db.family(family_id):
+            raise Forbidden("unknown family")
+        clean_name = (name or "").strip()
+        clean_label = (label or "").strip()
+        clean_upi = (upi_id or "").strip().lower()
+        if not clean_name or not clean_label:
+            raise InvalidInput("Name aur label dono zaroori hain (jaise 'Ramu' aur 'Dudhwala').")
+        if not re.fullmatch(r"[a-z0-9._-]{2,}@[a-z]{2,}", clean_upi):
+            raise InvalidInput("Valid UPI ID daalein (jaise ramu@okaxis).")
+        if per_txn_cap_rupees <= 0 or daily_cap_rupees < per_txn_cap_rupees:
+            raise InvalidInput("Per-txn cap > 0 aur daily cap >= per-txn cap hona chahiye.")
+        row = self.db.upsert_beneficiary(
+            family_id=family_id,
+            name=clean_name,
+            label=clean_label,
+            upi_id=clean_upi,
+            per_txn_cap=rupees_to_paise(int(per_txn_cap_rupees)),
+            daily_cap=rupees_to_paise(int(daily_cap_rupees)),
+        )
+        self.db.audit("child", "beneficiary.added", {"family_id": family_id, "beneficiary_id": row["id"], "name": clean_name})
+        return row
 
     def _handle_message(self, call: dict[str, Any], meta: dict[str, Any], proposal: Proposal, trace: dict[str, Any]) -> Outcome:
         family_id = call["family_id"]
@@ -1093,6 +1375,18 @@ class Orchestrator:
         today = self.db.spend_between(family["id"], iso(day_start.astimezone(timezone.utc)), end)
         month = self.db.spend_between(family["id"], iso(month_start.astimezone(timezone.utc)), end)
         return today, month
+
+    def _spend_for_payee(self, family: dict[str, Any], capability: str, payee: str | None) -> int:
+        if not payee:
+            return 0
+        tz = ZoneInfo(family.get("timezone") or self.settings.monthly_timezone)
+        local_now = self.clock.now().astimezone(tz)
+        day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        end = iso(local_now + timedelta(seconds=1))
+        return self.db.spend_between_payee(
+            family["id"], capability, payee,
+            iso(day_start.astimezone(timezone.utc)), end,
+        )
 
     def _recent_duplicate(
         self, family_id: str, call_id: str, capability: str, payee: str | None, amount: int | None

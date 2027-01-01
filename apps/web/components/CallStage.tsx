@@ -22,7 +22,8 @@ type Message = { role: "munshi" | "amma" | "system"; text: string; decision?: st
 const QUICK_PHRASES = [
   { label: "बिजली का बिल (J1)", text: "बिजली का बिल भर दो" },
   { label: "पानी का बिल (J2 · Approval)", text: "पानी का बिल भर दो" },
-  { label: "रामू को 5,000 भेज दे (J3)", text: "रामू को 5,000 भेज दे" },
+  { label: "कल्लू को 5,000 भेज दे (J3)", text: "कल्लू को 5,000 भेज दे" },
+  { label: "Ramu ko ₹500 (demo)", text: "Ramu ko 500 bhejo" },
   { label: "सिलेंडर खत्म (Sim)", text: "सिलेंडर खत्म हो गया" },
   { label: "दवाई मंगवा दो (Sim)", text: "दवाई मंगवा दो" },
   { label: "हाँ", text: "हाँ" },
@@ -145,7 +146,7 @@ export default function CallStage() {
     [callId, refresh, voiceOn],
   );
 
-  const sendDtmf = async (key: "1" | "2" | "*") => {
+  const sendDtmf = async (key: "1" | "2" | "3" | "4" | "5" | "*") => {
     if (!callId) return;
     setError(null);
     setBusy(true);
@@ -445,6 +446,30 @@ export default function CallStage() {
               </motion.div>
             ) : null}
           </div>
+
+          <AnimatePresence>
+            {last?.trace?.disambiguation?.options?.length ? (
+              <motion.div
+                className="dtmf-bar"
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: "auto" }}
+                exit={{ opacity: 0, height: 0 }}
+              >
+                <span className="mono">Chunein:</span>
+                {last.trace.disambiguation.options.map((opt, idx) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className="chip"
+                    disabled={!callId || busy}
+                    onClick={() => void sendDtmf(String(idx + 1) as "1" | "2" | "3" | "4" | "5")}
+                  >
+                    {idx + 1} · {opt.title}
+                  </button>
+                ))}
+              </motion.div>
+            ) : null}
+          </AnimatePresence>
 
           <AnimatePresence>
             {showDtmf ? (

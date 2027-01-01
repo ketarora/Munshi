@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/Python-3.11%2B-26344f?style=for-the-badge&logo=python&logoColor=f5efe2" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/FastAPI-Deterministic%20Core-3f6b4f?style=for-the-badge&logo=fastapi&logoColor=f5efe2" alt="FastAPI" />
   <img src="https://img.shields.io/badge/Next.js%2016-React%2019%20%2B%20Three.js-15171c?style=for-the-badge&logo=nextdotjs&logoColor=f5efe2" alt="Next.js 16" />
-  <img src="https://img.shields.io/badge/Pytest%20%2B%20Hypothesis-100%2F100%20Passed-b03820?style=for-the-badge" alt="100/100 Backend Tests Passed" />
+  <img src="https://img.shields.io/badge/Pytest%20%2B%20Hypothesis-106%2F106%20Passed-b03820?style=for-the-badge" alt="106/106 Backend Tests Passed" />
   <img src="https://img.shields.io/badge/Playwright%20%2B%20Axe-J1--J7%20%2B%20WCAG%20AA-a97f35?style=for-the-badge" alt="Playwright E2E and WCAG AA Passing" />
   <img src="https://img.shields.io/badge/Payments-SANDBOX%20MockLedger-8f2a16?style=for-the-badge" alt="Sandbox Ledger Only" />
 </p>
@@ -60,6 +60,8 @@ Every capability carries an explicit `LIVE`, `SANDBOX`, or `SIMULATED` stamp acr
 | **Understanding (Hindi / Hinglish / English)** | `LIVE` | Deterministic schema-locked intent parser tested on a 150-utterance regression set; discards prompt injections as `unclear`; optional LLM port disabled by default |
 | **Policy Engine, Limits, Approvals & Audit** | `LIVE` | Pure deterministic Python engine, explicit state machine (`statemachine.py`), integer-paise arithmetic, and SHA-256 hash-chained SQLite `audit_log` |
 | **Bill Fetching** | `SIMULATED` / `LIVE` | `FakeBiller` reads the local `bills` table and demo catalog by default. Set `MUNSHI_BILLER_URL` + `MUNSHI_BILLER_API_KEY` to switch to `HttpBiller`, which calls a gateway implementing [`docs/BILLER_CONTRACT.md`](docs/BILLER_CONTRACT.md). No utility vendor is integrated |
+| **Multi-board Meters** | `SIMULATED` | Demo BBPS-style catalog of 6 boards (MSEDCL, BESCOM, JVVNL, BRPL, DJB, Airtel Postpaid) with per-board customer fields. The child saves meters in the console; several meters in one category ask the parent to choose. Not a real BBPS connection |
+| **Saved Beneficiaries** | `SIMULATED` | The child saves payees (name + role, e.g. two different people named Ramu) with per-txn and daily caps. "Ramu ko 500 bhejo" asks which Ramu when two match, then reads back. Unknown payees are refused. No real UPI/IMPS rail is connected |
 | **Utility Bill Settlement** | `SANDBOX` | Idempotent `PersistentLedger` (SQLite) with failure injection; no real money moves. Cashfree is not integrated (access & current contract unverified) |
 | **LPG Gas & Medicine Refill** | `SIMULATED` | Fixed synthetic prices (`₹1,100` gas cylinder; `₹380–₹640` medicines) proving capability-plugin extensibility |
 | **Telephony, WhatsApp & Telegram** | `NOT CONNECTED` | Explicit port stubs behind `NotifierPort`; the in-app **Rohit Phone Simulator** delivers voice-note receipts & approvals |
@@ -391,7 +393,7 @@ erDiagram
 
 | Check / Metric | Latest Measured Result | Scope & Honest Caveat | Source |
 |---|---|---|---|
-| **Backend Unit, Property & Security Suite** | **100 / 100 passed** (`0` failed, 15 modules) | Covers policy boundaries (`Hypothesis`), paise math, state immutability, IDOR, PII scrubbing, HMAC replay, 200-call soak, & IST rollover | [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md) |
+| **Backend Unit, Property & Security Suite** | **106 / 106 passed** (`0` failed, 15 modules) | Covers policy boundaries (`Hypothesis`), paise math, state immutability, IDOR, PII scrubbing, HMAC replay, 200-call soak, & IST rollover | [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md) |
 | **Authored NLU Intent Baseline** | **150 / 150 (`100%`)** (`15/15` per intent) | 10 intents (`13` Devanagari, `137` Hinglish/English). Authored regression set — **not** open-world or dialect WER | [`docs/EVAL.md`](docs/EVAL.md) |
 | **In-Process 2-Turn Compute Latency** | **`4.68 ms` p50 · `16.11 ms` p95** (50 calls) | Includes NLU (`0.22 ms` p50), policy, resolve, read-back, confirmation, `MockLedger`, & audit writes. Excludes mic/browser ASR/TTS/network | [`scripts/measure_latency.py`](scripts/measure_latency.py) |
 | **Demo DB Reset Latency** | **`0.74 ms` p50 · `1.02 ms` max** | Resets 12 SQLite tables & seeds both families cleanly under `< 5s` budget | [`scripts/measure_latency.py`](scripts/measure_latency.py) |

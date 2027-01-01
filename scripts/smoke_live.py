@@ -120,6 +120,45 @@ def main() -> None:
         "call trace stored with 2 turns and audit ok",
     )
 
+    # Saved beneficiaries: two Ramus are seeded; a transfer asks which one.
+    boot = call("GET", "/api/console/bootstrap", headers=auth)
+    ramus = [b for b in boot["beneficiaries"] if b["name"] == "Ramu"]
+    check(len(ramus) == 2, "two saved Ramu beneficiaries are present")
+
+    start = call("POST", "/api/calls/start", {"caller_number": "9812345678"})
+    call_id = start["call_id"]
+    ask = call("POST", f"/api/calls/{call_id}/turn", {"text": "Ramu ko 100 bhejo"})
+    check(ask["decision"] == "CLARIFY", f"ambiguous Ramu asks to choose ({ask['decision']})")
+    options = ask["trace"]["disambiguation"]["options"]
+    check(len(options) == 2, f"disambiguation lists {len(options)} Ramu options")
+    pick = call("POST", f"/api/calls/{call_id}/dtmf", {"key": "1"})
+    check(pick["decision"] == "AUTO_EXECUTE", f"chosen Ramu enters read-back ({pick['decision']})")
+    sent = call("POST", f"/api/calls/{call_id}/dtmf", {"key": "1"})
+    check(
+        sent["txn"]["state"] == "SUCCEEDED" and sent["txn"]["amount_paise"] == 10000,
+        f"saved-payee transfer settled in SIMULATED ledger: {sent['txn']['state']}",
+    )
+
+    # Demo BBPS-style meter catalog: add a meter, then remove it.
+    catalog = call("GET", "/api/billers/catalog")
+    check(len(catalog["catalog"]) >= 6, f"biller catalog has {len(catalog['catalog'])} demo boards")
+    added = call(
+        "POST",
+        "/api/console/billers",
+        {
+            "biller_code": "MSEDCL",
+            "nickname": "Smoke Meter",
+            "customer_params": {"consumer_no": "170001234567", "bu_code": "4110"},
+        },
+        headers=auth,
+    )
+    meter_id = added["biller"]["id"]
+    check(added["biller"]["biller_code"] == "MSEDCL", "MSEDCL demo meter saved with validated params")
+    boot = call("GET", "/api/console/bootstrap", headers=auth)
+    check(any(fb["id"] == meter_id for fb in boot["family_billers"]), "saved meter appears in console")
+    removed = call("DELETE", f"/api/console/billers/{meter_id}", headers=auth)
+    check(removed["deleted"] is True, "saved meter deleted")
+
     out = call("POST", "/api/auth/logout", headers=auth)
     check(out["ok"] is True, "logout revokes session")
     expired = call("GET", "/api/auth/me", headers=auth, expect=401)

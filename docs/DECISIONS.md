@@ -164,3 +164,38 @@ every response carries `X-Request-ID` and `/api/*` requests log one JSON line.
 **Why:** a deployed service needs liveness, counters and a traceable request id.
 **Cost:** metrics are process-local counters from SQLite, not a Prometheus
 histogram; log shipping is still external.
+
+## D-20 — Saved beneficiaries: allowlisted transfers, still SIMULATED
+
+**Decision:** The child can save payees (`name`, `label` such as "Ramu · Dudhwala",
+`upi_id`, per-transaction cap, daily cap) in the Family Console. A parent request
+like "Ramu ko 500 bhejo" matches only saved payees. Two or more matches ask the
+parent to choose (voice or DTMF 1–5). One match goes to read-back. The transfer is
+charged on `PersistentLedger` (SIMULATED); no real UPI/IMPS rail is connected.
+The policy engine enforces the family cap, the per-beneficiary per-transaction cap
+and a per-beneficiary daily cap (`P-PER-TXN-CAP`, `P-DAILY-CAP`). Over a cap needs
+the child's approval. Unknown payees are still refused (`unsupported_transfer`).
+**Why:** families already send small amounts to regular helpers (milkman, driver).
+Hiding that need pushed users to unofficial workarounds. Named saved payees with
+caps keep the child in control and remove name ambiguity.
+**Cost:** unlike bills, the amount for a saved-payee transfer is spoken by the
+parent. Read-back plus caps plus the child's approval are the safety net. Real
+UPI/IMPS needs a regulated partner and bank-grade KYC, which is not shipped.
+Beneficiary matching uses the saved name/label text (Roman Hinglish / English);
+Devanagari names are not transliterated.
+
+## D-21 — Multi-board meters use a demo BBPS-style catalog (SIMULATED)
+
+**Decision:** `BBPS_BILLER_CATALOG` in `rupeepay.py` holds six demo boards
+(MSEDCL, BESCOM, JVVNL, BRPL, DJB, Airtel Postpaid) with the customer parameter
+fields each board expects. The child picks a board and nickname, enters the
+parameters and saves a meter. The parameters are validated by pattern, then the
+meter is stored in `family_billers` with a demo amount. Paying that meter uses
+the stored amount and marks it paid. Saved meters replace the legacy demo bill
+for that category; after all saved meters are paid, the call refuses instead of
+falling back to the old demo bill.
+**Why:** a real home has more than one meter (home, shop) and forms differ by
+board. This shows the capability without inventing an integration.
+**Cost:** this is not a real BBPS connection. Board parameter formats are demo
+catalog metadata, not verified against live board APIs. A real gateway must sit
+behind an adapter with a verified contract.

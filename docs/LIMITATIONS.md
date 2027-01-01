@@ -13,6 +13,18 @@ This file is intentionally blunt. Do not remove warnings from the UI or pitch.
   `MUNSHI_BILLER_URL` and `MUNSHI_BILLER_API_KEY`; it must implement
   `docs/BILLER_CONTRACT.md`. If the biller is down or returns a bad payload, the
   call is refused and any pending transaction is cancelled (`revalidation_failed`).
+- **Saved-beneficiary transfers are SIMULATED.** The child can save payees (for
+  example two different people named Ramu) with per-transaction and daily caps.
+  A parent request is matched only against saved payees; two matches ask the parent
+  to choose. The charge goes to `PersistentLedger` (SIMULATED). No real UPI, IMPS or
+  bank rail is connected. Unlike bills, the transfer amount is spoken by the parent;
+  read-back, caps and child approval guard it. Unknown payees are still refused.
+  Names are matched as saved text (Roman Hinglish / English); Devanagari names are
+  not transliterated.
+- **Multi-board meters use a demo catalog.** The six boards (MSEDCL, BESCOM, JVVNL,
+  BRPL, DJB, Airtel Postpaid) and their parameter formats are demo metadata, not a
+  real BBPS connection. A real biller gateway still needs a partner and a verified
+  contract (`docs/BILLER_CONTRACT.md`).
 - **Gas and medicine are simulated.** Fixed synthetic prices, no LPG distributor, no
   pharmacy. They exist to show the capability-plugin pattern, not fulfilment.
 - **No telephony.** There is no inbound phone number, no live call interception, and

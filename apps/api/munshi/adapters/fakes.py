@@ -136,8 +136,13 @@ class FakeBiller:
 
         now = self.db.clock.now()
         due_date = (now + timedelta(days=7)).date().isoformat()
+        custom = {
+            fb["category"] for fb in self.db.list_family_billers(family_id, include_paid=True)
+        }
         for account in self.db.list_bill_accounts(family_id):
             biller = account["biller"]
+            if biller in custom:
+                continue
             if self.db.bill_any(family_id, biller) is not None:
                 continue
             price = BILLER_CATALOG.get(biller, {}).get("demo_paise")
@@ -161,6 +166,7 @@ class FakeBiller:
                 due_date=row["due_date"],
             )
             for row in self.db.list_bills(family_id)
+            if row["biller"] not in custom
         ]
 
     def mark_paid(self, family_id: str, biller: str) -> None:

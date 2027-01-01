@@ -51,6 +51,8 @@ class PolicyRequest:
     spent_this_month: int
     duplicate: bool = False
     requires_money: bool = True
+    beneficiary_daily_cap: int | None = None
+    beneficiary_spent_today: int = 0
 
 
 @dataclass(frozen=True)
@@ -156,6 +158,16 @@ def evaluate(req: PolicyRequest) -> PolicyResult:
         )
 
     # 10. Daily cap (spend already committed today + this amount).
+    #     A saved beneficiary also carries its own daily cap.
+    if (
+        req.beneficiary_daily_cap is not None
+        and req.beneficiary_spent_today + req.amount_paise > req.beneficiary_daily_cap
+    ):
+        return _result(
+            Decision.REQUIRE_CHILD_APPROVAL,
+            "P-DAILY-CAP",
+            "This payment would exceed today's cap for this beneficiary; the child must approve.",
+        )
     if req.spent_today + req.amount_paise > req.daily_cap:
         return _result(
             Decision.REQUIRE_CHILD_APPROVAL,
