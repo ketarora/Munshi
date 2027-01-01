@@ -67,7 +67,7 @@ proposal schema and NLU, add utterances and tests. No core rewrite is needed.
 ## 5. Verification
 
 - `.venv/Scripts/python -m pytest -q -p no:warnings` → 160 passed.
-- `scripts/smoke_live.py` → 19/19 checks passed against local, Docker and the
-  deployed API.
-- `apps/web` Playwright E2E + Axe + 360px check → passed against local, Docker
-  and the deployed site.
+- `scripts/smoke_live.py` → 30/30 checks passed against the local stack and the
+  deployed API (the Docker stack was verified on the previous release).
+- `apps/web` Playwright E2E + Axe + 360px check → passed against the local and
+  deployed site (Docker stack verified on the previous release).
