@@ -199,3 +199,34 @@ board. This shows the capability without inventing an integration.
 **Cost:** this is not a real BBPS connection. Board parameter formats are demo
 catalog metadata, not verified against live board APIs. A real gateway must sit
 behind an adapter with a verified contract.
+
+## D-22 — Understanding is paraphrase-first, not phrase-list-first
+
+**Decision:** The rule parser reads meaning from Hindi, Hinglish and English
+sentences in any common word order. It handles synonyms and actions ("jama",
+"chuka", "clear", "settle", "recharge", "paid"), English transfer forms ("send 500
+rupees to Ramu", "transfer 500 to Ramu"), "ke liye" and "ko/को" forms, spoken
+amounts ("paanch sau", "do hazaar", "₹500", Devanagari digits), and polite or
+negative wording. Saved payees are matched by a phonetic key: Devanagari names
+are transliterated and fuzzy-matched, so "रामू" matches "Ramu" and "Dudhvala"
+matches "Dudhwala". Option selection accepts ordinals in Hindi/English (and
+Devanagari digits), role labels and fuzzy role words. A repeated full request is
+never treated as an option pick.
+**Why:** a real parent does not speak in fixed demo sentences. Voice input also
+returns Devanagari and small spelling differences.
+**Cost:** it is still a deterministic parser with a fixed intent list. Unknown
+capabilities are refused, amounts still never auto-execute, and the policy engine
+still decides. No LLM or dialect ASR accuracy claim is made.
+
+## D-23 — Voice output picks a natural device voice; recognition returns alternatives
+
+**Decision:** `apps/web/lib/voice.ts` ranks voices: Natural/Neural online voices
+first, then Google voices, then any `hi-IN` voice. It splits long replies into
+sentence chunks so the browser does not cut them, and speaks slightly slowly
+(rate 0.94, pitch 1.02). Speech recognition asks for 3 alternatives and keeps
+the highest-confidence transcript.
+**Why:** local SAPI voices sound robotic (the "AI voice"), and long utterances
+can cut off in Chrome/Edge.
+**Cost:** the voice list belongs to the device and browser. Edge online Natural
+voices need a network connection. No recorded human voice or paid TTS vendor is
+shipped, and voice quality has not been judged by a listening panel.

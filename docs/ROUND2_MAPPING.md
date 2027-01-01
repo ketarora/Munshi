@@ -28,6 +28,8 @@ be fetched and linked, and the ledger and rate limits survive a restart.
 | Ops endpoints | `GET /api/ready` checks DB and audit chain; `GET /api/metrics` needs `MUNSHI_ADMIN_TOKEN`; every response has `X-Request-ID` and `/api/*` logs one JSON line. | `service.py`, `run.py` | `tests/test_scale.py` |
 | Saved beneficiaries (allowlisted transfers) | Child saves a payee (name, role label, UPI ID as text, per-txn cap, daily cap) in the console. "Ramu ko 500 bhejo" matches saved payees only; two matches ask the parent to choose by voice or DTMF; one match goes to read-back and child approval over caps. Charged on `PersistentLedger` (SIMULATED). | `capabilities/pay_beneficiary.py`, `orchestrator.py`, `policy.py`, `db.py`, `ConsoleView.tsx` | `tests/test_disambiguation_and_bbps.py` T-02, T-04, T-05 |
 | Multi-board meters (demo BBPS-style catalog) | Six demo boards with their own customer parameter fields. The child saves a meter (validated params, nickname). Several meters in one category ask the parent to choose. Saved meters replace the legacy demo bill for that category. SIMULATED demo catalog, not real BBPS. | `rupeepay.py` (`BBPS_BILLER_CATALOG`), `capabilities/pay_bill.py`, `orchestrator.py`, `ConsoleView.tsx` | `tests/test_disambiguation_and_bbps.py` T-01, T-03 |
+| Paraphrase-tolerant understanding | Hindi / Hinglish / English paraphrases, synonyms, any word order, spoken amounts ("paanch sau") and Devanagari payee names with phonetic fuzzy matching for any saved payee. | `nlu.py`, `text.py`, `db.py` (`find_beneficiaries`), `orchestrator.py` | `tests/test_paraphrase.py` P-01..P-05 |
+| Natural voice output | Picks Natural/Neural or Google device voices, chunks long replies, slower warm prosody; recognition keeps the best of 3 alternatives. | `apps/web/lib/voice.ts` | `apps/web/tests/e2e.mjs` + `tsc`/build |
 | Docker one-command stack | `docker compose up --build` builds API and web images, waits for API health, and serves the full app on ports 8000 and 3000. | `docker-compose.yml`, `apps/api/Dockerfile`, `apps/web/Dockerfile` | `scripts/smoke_live.py`, `apps/web/tests/e2e.mjs` |
 
 ## 3. Which modules serve the problem
@@ -64,7 +66,7 @@ proposal schema and NLU, add utterances and tests. No core rewrite is needed.
 
 ## 5. Verification
 
-- `.venv/Scripts/python -m pytest -q -p no:warnings` → 106 passed.
+- `.venv/Scripts/python -m pytest -q -p no:warnings` → 160 passed.
 - `scripts/smoke_live.py` → 19/19 checks passed against local, Docker and the
   deployed API.
 - `apps/web` Playwright E2E + Axe + 360px check → passed against local, Docker

@@ -3,7 +3,7 @@
 Status uses three words only: **covered** (automated and passing), **partial**
 (some behaviours covered, not the whole ID), or **not run** (no automated check).
 
-Last full run: `.venv/Scripts/python -m pytest` → **106 passed**; `apps/web` Playwright E2E + Axe (`npm run e2e`) → **passed** (`J1`–`J7`, `F-01`–`F-07`) against both the local dev stack and the Docker Compose stack. `apps/web` `tsc --noEmit && npm run build` → passed with `/login` route.
+Last full run: `.venv/Scripts/python -m pytest` → **160 passed**; `apps/web` Playwright E2E + Axe (`npm run e2e`) → **passed** (`J1`–`J7`, `F-01`–`F-07`) against the local stack and the live deployment (Docker stack was verified on the previous release). `apps/web` `tsc --noEmit && npm run build` → passed with `/login` route.
 
 | ID | What it checks | Status | Where |
 |---|---|---|---|
@@ -113,6 +113,12 @@ Last full run: `.venv/Scripts/python -m pytest` → **106 passed**; `apps/web` P
 | T-04 | Saved beneficiary per-transaction and daily caps enforced; daily cap asks the child | **covered** | `tests/test_disambiguation_and_bbps.py` |
 | T-05 | Saved billers/beneficiaries are tenant-scoped (IDOR delete returns 404) | **covered** | `tests/test_disambiguation_and_bbps.py` |
 | T-06 | Repeating an ambiguous name never auto-picks an option; the role label selects one Ramu | **covered** | `tests/test_disambiguation_and_bbps.py` |
+| P-01 | Hindi/Hinglish/English paraphrases map to the right intents | **covered** | `tests/test_paraphrase.py` |
+| P-02 | Transfer phrases extract payee and amount in any common word order | **covered** | `tests/test_paraphrase.py` |
+| P-03 | Spoken amounts (word numbers, Rs, ₹, Devanagari digits) parse correctly | **covered** | `tests/test_paraphrase.py` |
+| P-04 | Any saved payee (not only Ramu) works; typo and Hindi role/name matching work | **covered** | `tests/test_paraphrase.py` |
+| P-05 | "Mat bhejo" during read-back cancels the transfer | **covered** | `tests/test_paraphrase.py` |
+| F-11 | Natural voice picker and recognition alternatives compile and run in browser E2E | **partial** | `pickVoice` unit not automated; E2E covers page runtime; voice quality needs human listening |
 | D-02 | Docker Compose stack builds, runs healthy, and passes smoke + Playwright E2E | **covered (local machine)** | `docker compose up -d`, `scripts/smoke_live.py`, `apps/web/tests/e2e.mjs` |
 
 ## Known gaps

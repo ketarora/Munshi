@@ -139,6 +139,17 @@ def main() -> None:
         f"saved-payee transfer settled in SIMULATED ledger: {sent['txn']['state']}",
     )
 
+    # English paraphrase: "send 50 rupees to Dudhwala" finds the saved label.
+    start = call("POST", "/api/calls/start", {"caller_number": "9812345678"})
+    call_id = start["call_id"]
+    ask = call("POST", f"/api/calls/{call_id}/turn", {"text": "send 50 rupees to Dudhwala please"})
+    check(
+        ask["decision"] == "AUTO_EXECUTE" and "Ramu (Dudhwala)" in ask["reply"],
+        f"English paraphrase resolves saved label: {ask['decision']}",
+    )
+    pick = call("POST", f"/api/calls/{call_id}/dtmf", {"key": "1"})
+    check(pick["txn"]["state"] == "SUCCEEDED", "short spoken phrase confirms read-back")
+
     # Demo BBPS-style meter catalog: add a meter, then remove it.
     catalog = call("GET", "/api/billers/catalog")
     check(len(catalog["catalog"]) >= 6, f"biller catalog has {len(catalog['catalog'])} demo boards")

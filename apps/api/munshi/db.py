@@ -15,6 +15,7 @@ from .audit import GENESIS, ChainStatus, entry_hash, verify_rows
 from .clock import Clock, SystemClock, iso
 from .domain import TxnState
 from .privacy import hash_phone
+from .text import name_key
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS families (
@@ -537,13 +538,33 @@ class Database:
         return dict(row) if row else None
 
     def find_beneficiaries(self, family_id: str, query: str) -> list[dict[str, Any]]:
+        """Match saved payees by name/role, allowing spelling and script variants."""
+        from difflib import SequenceMatcher
+
         q = (query or "").strip().lower()
         if not q:
             return []
+        q_key = name_key(q)
+        q_tokens = [tok for tok in q_key.split() if tok]
         matches: list[dict[str, Any]] = []
         for row in self.list_beneficiaries(family_id):
             hay = f"{row['name']} {row['label']}".lower()
-            if q in hay:
+            hay_key = name_key(hay)
+            hay_tokens = [tok for tok in hay_key.split() if tok]
+            ok = q in hay or bool(q_key and q_key in hay_key)
+            if not ok:
+                for qt in q_tokens:
+                    if len(qt) < 3:
+                        continue
+                    for ht in hay_tokens:
+                        if len(ht) < 3:
+                            continue
+                        if qt == ht or SequenceMatcher(None, qt, ht).ratio() >= 0.8:
+                            ok = True
+                            break
+                    if ok:
+                        break
+            if ok:
                 matches.append(row)
         return matches
 

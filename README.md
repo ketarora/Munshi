@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/Python-3.11%2B-26344f?style=for-the-badge&logo=python&logoColor=f5efe2" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/FastAPI-Deterministic%20Core-3f6b4f?style=for-the-badge&logo=fastapi&logoColor=f5efe2" alt="FastAPI" />
   <img src="https://img.shields.io/badge/Next.js%2016-React%2019%20%2B%20Three.js-15171c?style=for-the-badge&logo=nextdotjs&logoColor=f5efe2" alt="Next.js 16" />
-  <img src="https://img.shields.io/badge/Pytest%20%2B%20Hypothesis-106%2F106%20Passed-b03820?style=for-the-badge" alt="106/106 Backend Tests Passed" />
+  <img src="https://img.shields.io/badge/Pytest%20%2B%20Hypothesis-160%2F160%20Passed-b03820?style=for-the-badge" alt="160/160 Backend Tests Passed" />
   <img src="https://img.shields.io/badge/Playwright%20%2B%20Axe-J1--J7%20%2B%20WCAG%20AA-a97f35?style=for-the-badge" alt="Playwright E2E and WCAG AA Passing" />
   <img src="https://img.shields.io/badge/Payments-SANDBOX%20MockLedger-8f2a16?style=for-the-badge" alt="Sandbox Ledger Only" />
 </p>
@@ -393,7 +393,7 @@ erDiagram
 
 | Check / Metric | Latest Measured Result | Scope & Honest Caveat | Source |
 |---|---|---|---|
-| **Backend Unit, Property & Security Suite** | **106 / 106 passed** (`0` failed, 15 modules) | Covers policy boundaries (`Hypothesis`), paise math, state immutability, IDOR, PII scrubbing, HMAC replay, 200-call soak, & IST rollover | [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md) |
+| **Backend Unit, Property & Security Suite** | **160 / 160 passed** (`0` failed, 15 modules) | Covers policy boundaries (`Hypothesis`), paise math, state immutability, IDOR, PII scrubbing, HMAC replay, 200-call soak, & IST rollover | [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md) |
 | **Authored NLU Intent Baseline** | **150 / 150 (`100%`)** (`15/15` per intent) | 10 intents (`13` Devanagari, `137` Hinglish/English). Authored regression set — **not** open-world or dialect WER | [`docs/EVAL.md`](docs/EVAL.md) |
 | **In-Process 2-Turn Compute Latency** | **`4.68 ms` p50 · `16.11 ms` p95** (50 calls) | Includes NLU (`0.22 ms` p50), policy, resolve, read-back, confirmation, `MockLedger`, & audit writes. Excludes mic/browser ASR/TTS/network | [`scripts/measure_latency.py`](scripts/measure_latency.py) |
 | **Demo DB Reset Latency** | **`0.74 ms` p50 · `1.02 ms` max** | Resets 12 SQLite tables & seeds both families cleanly under `< 5s` budget | [`scripts/measure_latency.py`](scripts/measure_latency.py) |

@@ -48,7 +48,9 @@ from .ports import (
 )
 from .privacy import hash_phone
 from .rupeepay import BBPS_BILLER_CATALOG, BILLER_CATALOG
+from .nlu import parse_amount_rupees
 from .statemachine import assert_transition, is_terminal
+from .text import key_tokens, normalise_digits
 
 MONEY_INTENTS = {"pay_bill", "pay_beneficiary", "book_gas_cylinder", "refill_medicine"}
 ALL_INTENTS = {
@@ -1008,26 +1010,57 @@ class Orchestrator:
             meta.update({"awaiting": None, "disambiguation": None, "clarify_count": 0})
             return Outcome("Theek hai, nahi kar raha. Kuch aur karna hai?", "REJECT", lang)
 
-        norm = (raw_text or "").lower().strip()
+        norm = normalise_digits(raw_text or "").lower().strip()
         chosen: dict[str, Any] | None = None
-        word_map = {1: ("1", "ek", "pehla", "first", "one"), 2: ("2", "do", "dusra", "second", "two"),
-                    3: ("3", "teen", "teesra", "third", "three"), 4: ("4", "char", "fourth", "four"),
-                    5: ("5", "paanch", "fifth", "five")}
         tokens = set(re.findall(r"[a-z0-9\u0900-\u097F]+", norm))
-        for idx, opt in enumerate(options, start=1):
-            if tokens & set(word_map.get(idx, ())):
-                chosen = opt
-                break
+        query_keys = set(key_tokens(norm))
+        # A full new request ("Ramu ko 600 bhejo") is not an option pick.
+        is_index = norm in {"1", "2", "3", "4", "5"}
+        has_command = not is_index and (
+            bool(re.search(r"\d", norm)) or any(
+                marker in norm
+                for marker in ("bhej", "transfer", "send", "भेज", "rupees", "rupaye", "रुपये", "bill", "बिल")
+            )
+        )
+        if not has_command:
+            word_map = {
+                1: ("1", "ek", "pehla", "pehli", "first", "one", "पहला", "पहली", "१"),
+                2: ("2", "dusra", "doosra", "dusri", "doosri", "second", "two", "दूसरा", "दूसरी", "२"),
+                3: ("3", "teen", "teesra", "tisra", "third", "three", "तीसरा", "तीसरी", "३"),
+                4: ("4", "char", "chautha", "fourth", "four", "चौथा", "चौथी", "४"),
+                5: ("5", "paanch", "panchwa", "fifth", "five", "पांचवां", "पाँचवाँ", "५"),
+            }
+            if norm in {"1", "2", "3", "4", "5"}:
+                tokens = {norm}
+            for idx, opt in enumerate(options, start=1):
+                if tokens & set(word_map.get(idx, ())):
+                    chosen = opt
+                    break
         if chosen is None:
             # Only a distinguishing word may select an option. Words shared by
             # every option (the common name, e.g. "Ramu") never pick one.
+            # Comparison uses a phonetic key so "दूधवाला" matches "Dudhwala".
+            from difflib import SequenceMatcher
+
             option_tokens = [
-                {w for w in re.findall(r"[a-z0-9]+", opt["title"].lower()) if len(w) >= 3}
-                for opt in options
+                {w for w in key_tokens(opt["title"]) if len(w) >= 3} for opt in options
             ]
             shared = set.intersection(*option_tokens) if option_tokens else set()
             for opt, words in zip(options, option_tokens):
-                if (words - shared) & tokens:
+                distinctive = words - shared
+                if distinctive & query_keys:
+                    chosen = opt
+                    break
+                if any(
+                    SequenceMatcher(None, qt, wt).ratio() >= 0.8
+                    for qt in query_keys for wt in distinctive
+                    if len(qt) >= 3 and len(wt) >= 3
+                ):
+                    chosen = opt
+                    break
+        if chosen is None and not has_command:
+            for opt in options:
+                if any(tok in norm for tok in key_tokens(opt["title"]) if len(tok) >= 5 and tok not in shared):
                     chosen = opt
                     break
 
@@ -1078,14 +1111,14 @@ class Orchestrator:
         if proposal.intent in {"deny", "pause"}:
             meta.update({"awaiting": None, "pending_beneficiary": None, "clarify_count": 0})
             return Outcome("Theek hai, nahi kar raha. Kuch aur karna hai?", "REJECT", lang)
-        match = re.search(r"\b(\d{1,6})\b", (raw_text or "").replace(",", ""))
-        if not match or int(match.group(1)) <= 0:
+        amount = parse_amount_rupees(raw_text or "")
+        if amount is None or amount <= 0:
             return Outcome("Kitne rupaye bhejne hain? Number boliye, jaise 500.", "CLARIFY", lang)
         chosen = meta["pending_beneficiary"]
         meta.update({"awaiting": None, "pending_beneficiary": None, "clarify_count": 0})
         next_prop = Proposal(
             intent="pay_beneficiary",
-            slots={"beneficiary_id": chosen["id"], "amount_rupees": int(match.group(1))},
+            slots={"beneficiary_id": chosen["id"], "amount_rupees": int(amount)},
             confidence=0.95,
             language_detected=lang,
         )

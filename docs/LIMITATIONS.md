@@ -39,7 +39,14 @@ This file is intentionally blunt. Do not remove warnings from the UI or pitch.
 - **Haryanvi / regional dialect accuracy is unmeasured.** The 150-utterance NLU set is
   authored and synthetic. It shows the intent layer is testable and that no transfer
   request slips on that set; it is not a dialect WER study.
-- TTS voice quality depends on the operating system’s installed Hindi voice.
+- TTS voice quality depends on the browser and operating system. The app picks
+  Natural/Neural online voices (Edge) or Google voices (Chrome) when present, and
+  falls back to the device's Hindi voice, which can sound robotic. No recorded
+  human voice or paid TTS vendor is shipped, and no listening panel has rated the
+  output.
+- Understanding is rule-based and paraphrase-tolerant across Hindi, Hinglish and
+  English (Hindi script payees are transliterated and fuzzy-matched). It is not an
+  LLM and does not claim dialect ASR accuracy.
 - There are no voice biometrics. Identity is the registered phone number hash.
 
 ## Security and auth
